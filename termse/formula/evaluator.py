@@ -64,10 +64,16 @@ def lift(ctx: Ctx, fn, args: list, errors_ok: bool = False):
     """Apply a scalar function, mapping it over any array/range arguments."""
     if not any(_is_multi(a) for a in args):
         vals = [None if a is MISSING else _deref(ctx, a) for a in args]
-        if not errors_ok:
-            for v in vals:
-                if isinstance(v, ExcelError):
-                    return v
+        for v in vals:
+            if type(v) is FuncValue:
+                # A bare name like Rate that isn't a defined name: only functions such as
+                # GROUPBY take a function there, so Excel reads it as an undefined name.
+                if not errors_ok:
+                    return NAME
+                vals = [NAME if type(x) is FuncValue else x for x in vals]
+                break
+            if not errors_ok and isinstance(v, ExcelError):
+                return v
         return _safe(fn, *vals)
     if ctx.legacy and any(isinstance(a, RefValue) and not a.is_cell for a in args):
         args = [intersect(ctx, a) if isinstance(a, RefValue) and not a.is_cell else a for a in args]
@@ -78,6 +84,7 @@ def lift(ctx: Ctx, fn, args: list, errors_ok: bool = False):
     nc = max(a.ncols for a in arrs if a is not None)
     scal = [None if (a is None and args[i] is MISSING) else (_deref(ctx, args[i]) if a is None else None)
             for i, a in enumerate(arrs)]
+    scal = [NAME if type(v) is FuncValue else v for v in scal]
     rows = []
     for i in range(nr):
         row = []

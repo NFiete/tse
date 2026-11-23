@@ -964,6 +964,8 @@ XLFN_FUNCS = {
     # engineering functions added in Excel 2010-2013
     "BITAND", "BITOR", "BITXOR", "BITLSHIFT", "BITRSHIFT", "ERF.PRECISE", "ERFC.PRECISE", "IMCOSH", "IMCOT",
     "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH", "IMTAN",
+    # financial functions added in Excel 2013
+    "PDURATION", "RRI",
 }
 _XLWS_FUNCS = {"FILTER", "SORT"}
 # Functions whose arguments may be functions (eta-reduced LAMBDAs such as SUM in

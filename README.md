@@ -1,4 +1,4 @@
-# tse
+# tse - terminal spreadsheet editor
 
 tse (terminal spreadsheet editor) is a spreadsheet for the terminal that is
 mostly compatible with xlsx files.
