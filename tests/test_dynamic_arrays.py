@@ -47,15 +47,18 @@ def test_groupby_basic(sales):
     assert sales["Z1"] == "East"
     assert grid(sales, "=GROUPBY(A1:A6,C1:C6,SUM,3)") == [
         ["Region", "Sales"], ["East", 18], ["West", 8], ["Total", 26]]
-    # nested groups show them
-    assert grid(sales, "=GROUPBY(A1:B6,C1:C6,SUM,,1)")[0] == ["Region", "Product", "Sales"]
+    # not even for nested groups (Microsoft's docs say otherwise, but Excel doesn't)
+    assert grid(sales, "=GROUPBY(A1:B6,C1:C6,SUM,,1)")[0] == ["East", "A", 11]
     # no header row: nothing is detected or shown
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM)") == [["East", 18], ["West", 8], ["Total", 26]]
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,AVERAGE,0,0)") == [["East", 6], ["West", 4]]
 
 
 def test_groupby_subtotals_and_sorting(sales):
+    # by default only a grand total, even for nested groups
     assert grid(sales, "=GROUPBY(A2:B6,C2:C6,SUM,0)") == [
+        ["East", "A", 11], ["East", "B", 7], ["West", "A", 3], ["West", "B", 5], ["Total", None, 26]]
+    assert grid(sales, "=GROUPBY(A2:B6,C2:C6,SUM,0,2)") == [
         ["East", "A", 11], ["East", "B", 7], ["East", None, 18],
         ["West", "A", 3], ["West", "B", 5], ["West", None, 8],
         ["Grand Total", None, 26]]
@@ -356,19 +359,26 @@ def test_ranges_past_the_used_area_keep_their_size(ws):
     assert ws["C1"] == 4
 
 
-def test_groupby_layouts_match_excel():
-    """tests/fixtures/excel_groupby.xlsx was saved by Excel: recalculating every GROUPBY and
-    PIVOTBY in it must reproduce the results Excel stored."""
+def _plain(v):
+    """A cell value as openpyxl reads it back: errors as their text, blanks as None."""
+    return v.code if isinstance(v, ExcelError) else None if v == "" else v
+
+
+@pytest.mark.parametrize("name", ["excel_groupby.xlsx", "excel_groupby2.xlsx", "excel_groupby3.xlsx"])
+def test_groupby_layouts_match_excel(name):
+    """These fixtures were saved by Excel: recalculating every GROUPBY and PIVOTBY in them
+    (and the odd LET) must reproduce the results Excel stored."""
     import os
 
     import openpyxl
 
-    path = os.path.join(os.path.dirname(__file__), "fixtures", "excel_groupby.xlsx")
-    expected = openpyxl.load_workbook(path, data_only=True).active
+    path = os.path.join(os.path.dirname(__file__), "fixtures", name)
+    saved = openpyxl.load_workbook(path, data_only=True)
     book = xlsx.load(path)
-    sheet = book.sheets[0]
     book.recalc_all()
-    rows, cols = range(1, expected.max_row + 2), range(1, expected.max_column + 2)
-    got = [[book.get_value(sheet, r, c) for c in cols] for r in rows]
-    want = [[expected.cell(r, c).value for c in cols] for r in rows]
-    assert [[None if v == "" else v for v in row] for row in got] == want
+    for sheet in book.sheets:
+        expected = saved[sheet.name]
+        rows, cols = range(1, expected.max_row + 2), range(1, expected.max_column + 2)
+        got = [[_plain(book.get_value(sheet, r, c)) for c in cols] for r in rows]
+        want = [[expected.cell(r, c).value for c in cols] for r in rows]
+        assert got == want, sheet.name

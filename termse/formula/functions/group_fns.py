@@ -69,11 +69,12 @@ def _padded(arrays: list[Array]) -> list[Array]:
     return [a if a.nrows == n else Array(a.rows + [[None] * a.ncols] * (n - a.nrows)) for a in arrays]
 
 
-def _headers(ctx, mode, values: Array, multi_level: bool) -> tuple[bool, bool]:
-    """(data has a header row, show headers in the result)."""
+def _headers(ctx, mode, values: Array) -> tuple[bool, bool]:
+    """(data has a header row, show headers in the result). Left out, Excel detects a header
+    row but never shows it (even for nested groups, whatever its docs say)."""
     if mode is MISSING:
         has = values.nrows >= 2 and isinstance(values.rows[0][0], str) and is_number(values.rows[1][0])
-        return has, multi_level  # Excel shows detected headers only for nested groups
+        return has, False
     m = to_int(scalar_arg(ctx, mode))
     if m not in (0, 1, 2, 3):
         raise XLError(VALUE)
@@ -102,7 +103,7 @@ def _filter(ctx, flt, ndata: int, has_header: bool) -> list[int]:
 
 def _depth(ctx, v, nfields: int, table: bool) -> int:
     if v is MISSING:
-        return 2 if nfields > 1 and not table else 1
+        return 1  # a grand total only, despite Microsoft's docs promising subtotals
     d = to_int(scalar_arg(ctx, v))
     limit = 1 if table else nfields
     return max(-limit, min(limit, d))
@@ -254,14 +255,45 @@ def _split(a: Array, has_header: bool, generated: str):
     return names, a
 
 
-def _layout(funcs: list, vertical: bool, nv: int):
-    """How the functions spread out: the functions giving each output row (None: the row's
-    cells each name their own) and the (function, value column) pair of each value cell.
-    Functions in a row get their own columns, function-major; in a column (VSTACK), their
-    own rows, with a column naming the function after the row labels."""
-    if vertical:
-        return funcs, [(None, j) for j in range(nv)]
-    return [None], [(f, j) for f in funcs for j in range(nv)]
+class _Layout:
+    """Where each (function, value column) pair goes. Functions pair up with value columns
+    one to one, or a single function or value column goes with every one of the other
+    (anything else is #VALUE!). Functions in a row put the pairs in columns, under a row of
+    function names. In a column (VSTACK), each pair gets its own row, labelled after the row
+    fields with the function's name (and the value column's, if there are several)."""
+
+    def __init__(self, funcs: list, vertical: bool, vheaders: list):
+        nv = len(vheaders)
+        if len(funcs) == 1:
+            pairs = [(funcs[0], j) for j in range(nv)]
+        elif nv == 1 or len(funcs) == nv:
+            pairs = [(f, j if nv > 1 else 0) for j, f in enumerate(funcs)]
+        else:
+            raise XLError(VALUE)
+        self.func_row = len(funcs) > 1 and not vertical
+        if vertical:
+            self.rows, self.cols = pairs, [None]
+            self.nlabels = 1 + (nv > 1)
+            self.headers = [vheaders[0] if nv == 1 else None]
+        else:
+            self.rows, self.cols = [None], pairs
+            self.nlabels = 0
+            self.headers = [vheaders[j] for _, j in pairs]
+        self.vheaders = vheaders
+
+    def labels(self, pair) -> list:
+        if pair is None:
+            return []
+        f, j = pair
+        return [_fname(f)] + ([self.vheaders[j]] if self.nlabels > 1 else [])
+
+    def func_names(self) -> list:
+        return [_fname(f) for f, _ in self.cols]
+
+
+def _fname(f) -> str:
+    """A function's label in the result; Excel calls a LAMBDA CUSTOM."""
+    return "CUSTOM" if isinstance(f, LambdaValue) else f.name
 
 
 @fn("GROUPBY", kind="raw", min_args=3, max_args=8)
@@ -274,7 +306,7 @@ def GROUPBY(ctx, row_fields, values, function, field_headers=MISSING, total_dept
     if rel not in (0, 1):
         raise XLError(VALUE)
     table = rel == 1 and nrf > 1
-    has, show = _headers(ctx, field_headers, vals, nrf > 1)
+    has, show = _headers(ctx, field_headers, vals)
     rheaders, rf = _split(rf, has, "Row Field")
     vheaders, vals = _split(vals, has, "Values")
     idxs = _filter(ctx, filter_array, rf.nrows, has)
@@ -286,17 +318,16 @@ def GROUPBY(ctx, row_fields, values, function, field_headers=MISSING, total_dept
     agg = _Aggregator(ctx, vals, funcs)
     root = _tree(rf.rows, idxs, table)
     _sort_tree(root, specs, nrf, table, agg.total(idxs))
-    row_funcs, cols = _layout(funcs, vertical, nv)
-    fcol = [None] if vertical else []
+    lay = _Layout(funcs, vertical, vheaders)
     out = []
-    if len(funcs) > 1 and not vertical:
-        out.append([None] * nrf + [f.name for f, _ in cols])
+    if lay.func_row:
+        out.append([None] * nrf + lay.func_names())
     if show:
-        out.append(rheaders + fcol + [vheaders[j] for _, j in cols])
+        out.append(rheaders + [None] * lay.nlabels + lay.headers)
     for labels, g in _entries(root, nrf, depth, table):
-        for rfn in row_funcs:
-            name = [rfn.name] if vertical else []
-            out.append(labels + name + [agg(g.rows, j, rfn or f, idxs) for f, j in cols])
+        for rp in lay.rows:
+            out.append(labels + lay.labels(rp) + [agg(g.rows, j, f, idxs) for f, j in
+                                                  (rp or cp for cp in lay.cols)])
     return Array(out)
 
 
@@ -309,7 +340,7 @@ def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING
     funcs, vertical = _functions(function)
     rf, cf, vals = _padded([to_array(ctx, row_fields), to_array(ctx, col_fields), to_array(ctx, values)])
     nrf, ncf, nv = rf.ncols, cf.ncols, vals.ncols
-    has, show = _headers(ctx, field_headers, vals, nrf > 1 or ncf > 1)
+    has, show = _headers(ctx, field_headers, vals)
     rheaders, rf = _split(rf, has, "Row Field")
     cheaders, cf = _split(cf, has, "Column Field")
     vheaders, vals = _split(vals, has, "Values")
@@ -327,7 +358,7 @@ def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING
     _sort_tree(croot, _sort_specs(ctx, col_sort_order, ncf, nv), ncf, False, agg.total(idxs))
     rentries = _entries(rroot, nrf, _depth(ctx, row_total_depth, nrf, False), False)
     centries = _entries(croot, ncf, _depth(ctx, col_total_depth, ncf, False), False)
-    row_funcs, cols = _layout(funcs, vertical, nv)
+    lay = _Layout(funcs, vertical, vheaders)
     two_args = any(arity(f)[0] >= 2 for f in funcs)
 
     def total_rows(rg: _Group, cg: _Group) -> list[int]:
@@ -343,31 +374,34 @@ def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING
         pr = rg.parent or rg
         return [i for i in cg.rows if i in pr.rowset()]
 
-    # Header rows, top down: the column fields' names (above the first value column), each
-    # column field's labels, the function names, then the row fields' and values' names.
-    lead = nrf + vertical
-    width = lead + len(centries) * len(cols)
+    # Header rows, top down: the column fields' names (in one cell above the first value
+    # column, joined with commas), each column field's labels, the function names, then the
+    # row fields' and values' names.
+    lead = nrf + lay.nlabels
+    width = lead + len(centries) * len(lay.cols)
     out = []
     if show:
-        out.append(([None] * lead + list(cheaders) + [None] * width)[:width])
+        names = ", ".join("" if h is None else str(h) for h in cheaders)
+        out.append([None] * lead + [names] + [None] * (width - lead - 1))
     for level in range(ncf):
         row = [None] * lead
         for labels, _ in centries:
-            row.extend([labels[level]] * len(cols))
+            row.extend([labels[level]] * len(lay.cols))
         out.append(row)
-    if len(funcs) > 1 and not vertical:
-        out.append([None] * lead + [f.name for _ in centries for f, _ in cols])
-    if show or nv > 1:
-        row = (list(rheaders) if show else [None] * nrf) + [None] * vertical
-        out.append(row + [vheaders[j] for _ in centries for _, j in cols])
+    if lay.func_row:
+        out.append([None] * lead + lay.func_names() * len(centries))
+    if show or (nv > 1 and not vertical):
+        row = (list(rheaders) if show else [None] * nrf) + [None] * lay.nlabels
+        out.append(row + lay.headers * len(centries))
     for rlabels, rg in rentries:
-        for rfn in row_funcs:
-            row = list(rlabels) + ([rfn.name] if vertical else [])
+        for rp in lay.rows:
+            row = list(rlabels) + lay.labels(rp)
             for _, cg in centries:
                 cset = cg.rowset()
                 rows = [i for i in rg.rows if i in cset]
                 tot = total_rows(rg, cg) if two_args else None
-                for f, j in cols:
-                    row.append(agg(rows, j, rfn or f, tot) if rows else None)
+                for cp in lay.cols:
+                    f, j = rp or cp
+                    row.append(agg(rows, j, f, tot) if rows else None)
             out.append(row)
     return Array(out)
