@@ -49,16 +49,17 @@ def _norm(v):
 # ------------------------------------------------------------------ argument handling
 
 
-def _functions(f) -> list:
-    """The function argument: a function value or LAMBDA, or a row or column of them."""
+def _functions(f) -> tuple[list, bool]:
+    """The function argument: a function value or LAMBDA, or a row or column of them. Also says
+    whether they are stacked vertically (VSTACK), which gives each function its own result row."""
     if isinstance(f, (FuncValue, LambdaValue)):
-        return [f]
+        return [f], False
     if isinstance(f, ExcelError):
         raise XLError(f)
     if isinstance(f, Array) and (f.nrows == 1 or f.ncols == 1):
         items = list(f.flat())
         if items and all(isinstance(x, (FuncValue, LambdaValue)) for x in items):
-            return items
+            return items, len(items) > 1 and f.nrows > 1
     raise XLError(VALUE)
 
 
@@ -72,7 +73,7 @@ def _headers(ctx, mode, values: Array, multi_level: bool) -> tuple[bool, bool]:
     """(data has a header row, show headers in the result)."""
     if mode is MISSING:
         has = values.nrows >= 2 and isinstance(values.rows[0][0], str) and is_number(values.rows[1][0])
-        return has, has or multi_level
+        return has, multi_level  # Excel shows detected headers only for nested groups
     m = to_int(scalar_arg(ctx, mode))
     if m not in (0, 1, 2, 3):
         raise XLError(VALUE)
@@ -181,7 +182,8 @@ def _sort_tree(root: _Group, specs: list[int], nfields: int, table: bool, total)
 
 def _entries(root: _Group, nfields: int, depth: int, table: bool) -> list[tuple[list, _Group]]:
     """Output lines in order: (labels for the field columns, group). Subtotal lines show the
-    group's own labels with blanks for the deeper fields; the grand total line says Total."""
+    group's own labels with blanks for the deeper fields; the grand total line says Total, or
+    Grand Total when there are subtotals too."""
     out = []
 
     def labels(g: _Group) -> list:
@@ -202,7 +204,8 @@ def _entries(root: _Group, nfields: int, depth: int, table: bool) -> list[tuple[
 
     walk(root)
     if depth:
-        total = (["Total"] + [None] * (nfields - 1), root)
+        grand = "Grand Total" if not table and nfields > 1 and abs(depth) > 1 else "Total"
+        total = ([grand] + [None] * (nfields - 1), root)
         if depth < 0:
             out.insert(0, total)
         else:
@@ -244,14 +247,6 @@ class _Aggregator:
         return get
 
 
-def _labels(funcs: list, vheaders: list, nv: int) -> list:
-    if len(funcs) == 1:
-        return list(vheaders)
-    if nv == 1:
-        return [f.name for f in funcs]
-    return [f"{h} {f.name}" if h is not None else f.name for h in vheaders for f in funcs]
-
-
 def _split(a: Array, has_header: bool, generated: str):
     if has_header:
         return list(a.rows[0]), Array(a.rows[1:])
@@ -259,10 +254,20 @@ def _split(a: Array, has_header: bool, generated: str):
     return names, a
 
 
+def _layout(funcs: list, vertical: bool, nv: int):
+    """How the functions spread out: the functions giving each output row (None: the row's
+    cells each name their own) and the (function, value column) pair of each value cell.
+    Functions in a row get their own columns, function-major; in a column (VSTACK), their
+    own rows, with a column naming the function after the row labels."""
+    if vertical:
+        return funcs, [(None, j) for j in range(nv)]
+    return [None], [(f, j) for f in funcs for j in range(nv)]
+
+
 @fn("GROUPBY", kind="raw", min_args=3, max_args=8)
 def GROUPBY(ctx, row_fields, values, function, field_headers=MISSING, total_depth=MISSING,
             sort_order=MISSING, filter_array=MISSING, field_relationship=MISSING):
-    funcs = _functions(function)
+    funcs, vertical = _functions(function)
     rf, vals = _padded([to_array(ctx, row_fields), to_array(ctx, values)])
     nrf, nv = rf.ncols, vals.ncols
     rel = 0 if field_relationship is MISSING else to_int(scalar_arg(ctx, field_relationship))
@@ -281,12 +286,17 @@ def GROUPBY(ctx, row_fields, values, function, field_headers=MISSING, total_dept
     agg = _Aggregator(ctx, vals, funcs)
     root = _tree(rf.rows, idxs, table)
     _sort_tree(root, specs, nrf, table, agg.total(idxs))
-    cols = [(j, f) for j in range(nv) for f in funcs]
+    row_funcs, cols = _layout(funcs, vertical, nv)
+    fcol = [None] if vertical else []
     out = []
+    if len(funcs) > 1 and not vertical:
+        out.append([None] * nrf + [f.name for f, _ in cols])
     if show:
-        out.append(rheaders + _labels(funcs, vheaders, nv))
+        out.append(rheaders + fcol + [vheaders[j] for _, j in cols])
     for labels, g in _entries(root, nrf, depth, table):
-        out.append(labels + [agg(g.rows, j, f, idxs) for j, f in cols])
+        for rfn in row_funcs:
+            name = [rfn.name] if vertical else []
+            out.append(labels + name + [agg(g.rows, j, rfn or f, idxs) for f, j in cols])
     return Array(out)
 
 
@@ -294,7 +304,9 @@ def GROUPBY(ctx, row_fields, values, function, field_headers=MISSING, total_dept
 def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING, row_total_depth=MISSING,
             row_sort_order=MISSING, col_total_depth=MISSING, col_sort_order=MISSING, filter_array=MISSING,
             relative_to=MISSING):
-    funcs = _functions(function)
+    from ..evaluator import arity
+
+    funcs, vertical = _functions(function)
     rf, cf, vals = _padded([to_array(ctx, row_fields), to_array(ctx, col_fields), to_array(ctx, values)])
     nrf, ncf, nv = rf.ncols, cf.ncols, vals.ncols
     has, show = _headers(ctx, field_headers, vals, nrf > 1 or ncf > 1)
@@ -315,8 +327,8 @@ def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING
     _sort_tree(croot, _sort_specs(ctx, col_sort_order, ncf, nv), ncf, False, agg.total(idxs))
     rentries = _entries(rroot, nrf, _depth(ctx, row_total_depth, nrf, False), False)
     centries = _entries(croot, ncf, _depth(ctx, col_total_depth, ncf, False), False)
-    cols = [(j, f) for j in range(nv) for f in funcs]
-    two_args = any(f.spec.min_args >= 2 for f in funcs)
+    row_funcs, cols = _layout(funcs, vertical, nv)
+    two_args = any(arity(f)[0] >= 2 for f in funcs)
 
     def total_rows(rg: _Group, cg: _Group) -> list[int]:
         if rel == 0:
@@ -331,27 +343,31 @@ def PIVOTBY(ctx, row_fields, col_fields, values, function, field_headers=MISSING
         pr = rg.parent or rg
         return [i for i in cg.rows if i in pr.rowset()]
 
+    # Header rows, top down: the column fields' names (above the first value column), each
+    # column field's labels, the function names, then the row fields' and values' names.
+    lead = nrf + vertical
+    width = lead + len(centries) * len(cols)
     out = []
+    if show:
+        out.append(([None] * lead + list(cheaders) + [None] * width)[:width])
     for level in range(ncf):
-        row = [None] * nrf
-        if show:
-            row[-1] = cheaders[level]
+        row = [None] * lead
         for labels, _ in centries:
             row.extend([labels[level]] * len(cols))
         out.append(row)
-    if show or len(cols) > 1:
-        row = list(rheaders) if show else [None] * nrf
-        names = _labels(funcs, vheaders, nv)
-        for _ in centries:
-            row.extend(names if len(cols) > 1 or show else [None] * len(cols))
-        out.append(row)
+    if len(funcs) > 1 and not vertical:
+        out.append([None] * lead + [f.name for _ in centries for f, _ in cols])
+    if show or nv > 1:
+        row = (list(rheaders) if show else [None] * nrf) + [None] * vertical
+        out.append(row + [vheaders[j] for _ in centries for _, j in cols])
     for rlabels, rg in rentries:
-        row = list(rlabels)
-        for _, cg in centries:
-            cset = cg.rowset()
-            rows = [i for i in rg.rows if i in cset]
-            tot = total_rows(rg, cg) if two_args else None
-            for j, f in cols:
-                row.append(agg(rows, j, f, tot) if rows else None)
-        out.append(row)
+        for rfn in row_funcs:
+            row = list(rlabels) + ([rfn.name] if vertical else [])
+            for _, cg in centries:
+                cset = cg.rowset()
+                rows = [i for i in rg.rows if i in cset]
+                tot = total_rows(rg, cg) if two_args else None
+                for f, j in cols:
+                    row.append(agg(rows, j, rfn or f, tot) if rows else None)
+            out.append(row)
     return Array(out)

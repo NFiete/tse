@@ -42,9 +42,13 @@ def grid(ws, formula):
 
 
 def test_groupby_basic(sales):
-    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,SUM)") == [
+    # a header row is detected but, with one level of groups, not shown (as in Excel)
+    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,SUM)") == [["East", 18], ["West", 8], ["Total", 26]]
+    assert sales["Z1"] == "East"
+    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,SUM,3)") == [
         ["Region", "Sales"], ["East", 18], ["West", 8], ["Total", 26]]
-    assert sales["Z1"] == "Region"
+    # nested groups show them
+    assert grid(sales, "=GROUPBY(A1:B6,C1:C6,SUM,,1)")[0] == ["Region", "Product", "Sales"]
     # no header row: nothing is detected or shown
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM)") == [["East", 18], ["West", 8], ["Total", 26]]
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,AVERAGE,0,0)") == [["East", 6], ["West", 4]]
@@ -54,10 +58,10 @@ def test_groupby_subtotals_and_sorting(sales):
     assert grid(sales, "=GROUPBY(A2:B6,C2:C6,SUM,0)") == [
         ["East", "A", 11], ["East", "B", 7], ["East", None, 18],
         ["West", "A", 3], ["West", "B", 5], ["West", None, 8],
-        ["Total", None, 26]]
+        ["Grand Total", None, 26]]
     # grand total and subtotals on top, groups sorted by sales, descending
     assert grid(sales, "=GROUPBY(A2:B6,C2:C6,SUM,0,-2,-3)") == [
-        ["Total", None, 26],
+        ["Grand Total", None, 26],
         ["East", None, 18], ["East", "A", 11], ["East", "B", 7],
         ["West", None, 8], ["West", "B", 5], ["West", "A", 3]]
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM,0,1,-1)") == [["West", 8], ["East", 18], ["Total", 26]]
@@ -65,13 +69,28 @@ def test_groupby_subtotals_and_sorting(sales):
     assert grid(sales, "=GROUPBY(A2:B6,C2:C6,SUM,0,2,{2,1},,1)") == [
         ["East", "A", 11], ["West", "A", 3], ["East", "B", 7], ["West", "B", 5], ["Total", None, 26]]
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM,0,1,5)") == "#VALUE!"
+    # with subtotals, the grand total is labelled Grand Total
+    assert grid(sales, "=GROUPBY(A1:B6,C1:C6,SUM,3,2)") == [
+        ["Region", "Product", "Sales"],
+        ["East", "A", 11], ["East", "B", 7], ["East", None, 18],
+        ["West", "A", 3], ["West", "B", 5], ["West", None, 8],
+        ["Grand Total", None, 26]]
 
 
 def test_groupby_filter_and_functions(sales):
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM,0,1,,C2:C6>4)") == [["East", 17], ["West", 5], ["Total", 22]]
     assert grid(sales, "=GROUPBY(A2:A6,C2:C6,SUM,0,1,,C2:C6>100)") == "#CALC!"
-    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,HSTACK(SUM,COUNT),3,0)") == [
-        ["Region", "SUM", "COUNT"], ["East", 18, 3], ["West", 8, 2]]
+    # functions in a row: a row of their names above the headers
+    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,HSTACK(SUM,COUNT),3)") == [
+        [None, "SUM", "COUNT"], ["Region", "Sales", "Sales"],
+        ["East", 18, 3], ["West", 8, 2], ["Total", 26, 5]]
+    assert grid(sales, "=GROUPBY(A2:A6,C2:C6,HSTACK(SUM,COUNT),0,0)") == [
+        [None, "SUM", "COUNT"], ["East", 18, 3], ["West", 8, 2]]
+    # in a column: a row for each, named in a column after the labels
+    assert grid(sales, "=GROUPBY(A1:A6,C1:C6,VSTACK(SUM,COUNT),3)") == [
+        ["Region", None, "Sales"],
+        ["East", "SUM", 18], ["East", "COUNT", 3], ["West", "SUM", 8], ["West", "COUNT", 2],
+        ["Total", "SUM", 26], ["Total", "COUNT", 5]]
     pct = grid(sales, "=GROUPBY(A2:A6,C2:C6,PERCENTOF)")
     assert [row[0] for row in pct] == ["East", "West", "Total"]
     assert pct[0][1] == pytest.approx(18 / 26) and pct[2][1] == 1
@@ -82,6 +101,22 @@ def test_pivotby(sales):
     assert grid(sales, "=PIVOTBY(A2:A6,B2:B6,C2:C6,SUM)") == [
         [None, "A", "B", "Total"], ["East", 11, 7, 18], ["West", 3, 5, 8], ["Total", 14, 12, 26]]
     assert grid(sales, "=PIVOTBY(A2:A6,B2:B6,C2:C6,SUM,0,0,,0)") == [[None, "A", "B"], ["East", 11, 7], ["West", 3, 5]]
+    # detected headers aren't shown for single fields
+    assert grid(sales, "=PIVOTBY(A1:A6,B1:B6,C1:C6,SUM)") == [
+        [None, "A", "B", "Total"], ["East", 11, 7, 18], ["West", 3, 5, 8], ["Total", 14, 12, 26]]
+    # shown headers: column field names, column labels, function names, then field names
+    assert grid(sales, "=PIVOTBY(A1:A6,B1:B6,C1:C6,HSTACK(SUM,COUNT),3)") == [
+        [None, "Product", None, None, None, None, None],
+        [None, "A", "A", "B", "B", "Total", "Total"],
+        [None, "SUM", "COUNT", "SUM", "COUNT", "SUM", "COUNT"],
+        ["Region", "Sales", "Sales", "Sales", "Sales", "Sales", "Sales"],
+        ["East", 11, 2, 7, 1, 18, 3], ["West", 3, 1, 5, 1, 8, 2], ["Total", 14, 3, 12, 2, 26, 5]]
+    assert grid(sales, "=PIVOTBY(A2:A6,B2:B6,C2:C6,VSTACK(SUM,COUNT),0,0,,0)") == [
+        [None, None, "A", "B"],
+        ["East", "SUM", 11, 7], ["East", "COUNT", 2, 1], ["West", "SUM", 3, 5], ["West", "COUNT", 1, 1]]
+    # a LAMBDA works too
+    assert grid(sales, "=PIVOTBY(A2:A6,B2:B6,C2:C6,LAMBDA(x,MAX(x)),0,0,,0)") == [
+        [None, "A", "B"], ["East", 10, 7], ["West", 3, 5]]
     # percent of the grand total
     pct = grid(sales, "=PIVOTBY(A2:A6,B2:B6,C2:C6,PERCENTOF,0,0,,0,,,2)")
     assert pct[1][1:] == [pytest.approx(11 / 26), pytest.approx(7 / 26)]
@@ -118,14 +153,14 @@ def test_groupby_round_trip(sales, tmp_path):
 
     saved = openpyxl.load_workbook(p).active
     assert saved["E1"].value.text == "=_xlfn.GROUPBY(A1:A6,C1:C6,_xleta.SUM)"
-    assert saved["E1"].value.ref == "E1:F4"
+    assert saved["E1"].value.ref == "E1:F3"
     # needs array evaluation, so it's saved as a one-cell dynamic array
     assert saved["H1"].value.text == "=INDEX(_xlfn.GROUPBY(A2:A6,C2:C6,_xleta.SUM),2,2)"
     assert saved["H1"].value.ref == "H1"
     book = xlsx.load(str(p))
     s = book.sheets[0]
     assert s.formulas[(1, 5)].text == "=GROUPBY(A1:A6,C1:C6,SUM)"
-    assert book.get_value(s, 3, 6) == 8
+    assert book.get_value(s, 2, 6) == 8
     assert book.get_value(s, 1, 8) == 8
     assert not s.stale
 
@@ -319,3 +354,21 @@ def test_ranges_past_the_used_area_keep_their_size(ws):
     # References that run to the end of the sheet stay trimmed to the used area.
     ws["C1"] = "=ROWS(A:A+1)"
     assert ws["C1"] == 4
+
+
+def test_groupby_layouts_match_excel():
+    """tests/fixtures/excel_groupby.xlsx was saved by Excel: recalculating every GROUPBY and
+    PIVOTBY in it must reproduce the results Excel stored."""
+    import os
+
+    import openpyxl
+
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "excel_groupby.xlsx")
+    expected = openpyxl.load_workbook(path, data_only=True).active
+    book = xlsx.load(path)
+    sheet = book.sheets[0]
+    book.recalc_all()
+    rows, cols = range(1, expected.max_row + 2), range(1, expected.max_column + 2)
+    got = [[book.get_value(sheet, r, c) for c in cols] for r in rows]
+    want = [[expected.cell(r, c).value for c in cols] for r in rows]
+    assert [[None if v == "" else v for v in row] for row in got] == want
