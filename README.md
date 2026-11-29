@@ -15,6 +15,7 @@ tse --vi budget.xlsx     # vi-style keys
 - Should be compatible with most excel workbooks
 - vi style keybindings (optional).
 - Undo-tree style undo
+- Runs VBA macros and VBA functions from `.xlsm` files (sandboxed; see [docs/macros.md](docs/macros.md))
 - Reasonably fast
 - Runs in the terminal
 

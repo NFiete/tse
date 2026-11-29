@@ -118,6 +118,16 @@ deliberate performance measure for large workbooks; keep it when touching those 
 - `model/inputparse.py` turns typed text (`12%`, `$5.50`, dates, times) into typed values + number
   format.
 
+### VBA (`vba/`)
+`.xlsm`/`.xltm` files get `book.vba` (a `VBAProject`; the binary itself round-trips untouched via
+openpyxl). `project.py` decodes vbaProject.bin, `parser.py` → `interp.py` runs it, `lib.py` is the
+VBA library and `excel.py` the object model over `Workbook`. Python objects expose VBA members as
+`g_<name>` / `s_<name>` methods (`objects.VObject`). Public standard-module Functions are UDFs
+(`Workbook._register`, `evaluator._call_named`); `VBAUnsupported` there keeps the cached value.
+Macros run in a UI worker thread as one undo step (`Application.begin/commit/finish`; commit
+before any structure/names change). The interpreter is sandboxed: never add file, shell or
+network access. Tests build xlsm files with `tests/vba_helpers.make_xlsm`. See docs/architecture.md.
+
 ### UI (`ui/`)
 - `app.py` `TermSEApp`: key bindings, edit mode (including "point mode" where arrows insert
   references into a formula), clipboard, dialogs, status bar; calls into model functions.

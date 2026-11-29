@@ -301,6 +301,10 @@ HELP_TEXT = """\
                                 (name, range, totals row, convert to range); formulas can use
                                 Table1\\[Column], Table1\\[#Totals] and \\[@Column] inside the table
 
+[b]Macros[/b]  (.xlsm files)
+  Alt+F8                        run a macro;  Alt+F11 shows the VBA code
+                                Functions written in VBA work in formulas
+
 [b]Files[/b]
   Ctrl+S / F12                  save / save as  (.xlsx, .xlsm, .csv)
   Ctrl+O / Ctrl+N               open / new

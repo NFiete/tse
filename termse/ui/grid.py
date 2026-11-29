@@ -102,6 +102,7 @@ class Grid(Widget, can_focus=True):
 
     def __init__(self, **kw):
         super().__init__(**kw)
+        self._frozen: dict = {}  # last rendered line per y (shown while a macro runs)
         self.book = None
         self.sheet = None
         self.active = (1, 1)
@@ -814,6 +815,15 @@ class Grid(Widget, can_focus=True):
         return content, gutter
 
     def render_line(self, y: int) -> Strip:
+        if getattr(self.app, "macro_running", False):
+            # a macro is changing the workbook in another thread: show what was there before
+            strip = self._frozen.get(y)
+            return strip if strip is not None else Strip.blank(self.size.width)
+        strip = self._render_line(y)
+        self._frozen[y] = strip
+        return strip
+
+    def _render_line(self, y: int) -> Strip:
         if self.sheet is None or self.book is None:
             return Strip.blank(self.size.width)
         L = self.layout()

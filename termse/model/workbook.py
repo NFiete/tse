@@ -249,6 +249,8 @@ class Workbook:
         self._tx_expand = False
         self.legacy: set[int] = set()  # id()s of cells holding formulas loaded without dynamic-array support
         self._spill_changed: list = []  # (sheet, r1, c1, r2, c2, anchor) whose spilled values changed
+        self.vba = None  # termse.vba.VBAProject of an .xlsm file: its Functions work in formulas
+        self.vba_error: str | None = None  # why the VBA project couldn't be read
         self._load_names()
 
     # ------------------------------------------------------------------ setup
@@ -711,6 +713,13 @@ class Workbook:
                 if named:
                     unsupported = [n for n in unsupported if n not in named]
                     name_nodes = name_nodes + [NameNode(n) for n in named]
+            vba = self.vba
+            if unsupported and vba is not None:
+                # user-defined functions from the workbook's VBA
+                udfs = [n for n in unsupported if vba.has_udf(n)]
+                if udfs:
+                    unsupported = [n for n in unsupported if n not in udfs]
+                    dyn = dyn or any(vba.is_volatile(n) for n in udfs)
             f.unsupported = sorted(unsupported) if unsupported else []
             f.volatile = dyn or any(functions[n].volatile for n in funcs if n in functions)
             f.positional = "ROW" in funcs or "COLUMN" in funcs or "CELL" in funcs

@@ -59,6 +59,8 @@ def _load(path: str) -> Workbook:
     except zipfile.BadZipFile as e:
         raise FileFormatError(f"Not a valid Excel file: {e}") from e
     book = Workbook(wb, path)
+    if keep_vba:
+        _load_vba(book, path)
     book.register_all()
     book.mark_legacy()
     _load_cached_values(book, path)
@@ -66,6 +68,17 @@ def _load(path: str) -> Workbook:
     book.initial_calc()
     book.warnings = detect_unpreservable(path)
     return book
+
+
+def _load_vba(book: Workbook, path: str):
+    from ..vba import VBAProjectError, load_from_xlsm
+
+    try:
+        book.vba = load_from_xlsm(path)
+    except VBAProjectError as e:
+        book.vba_error = str(e)
+    except Exception as e:  # noqa: BLE001  (never fail to open a workbook because of its macros)
+        book.vba_error = f"{type(e).__name__}: {e}"
 
 
 def _norm_cached(value, data_type, epoch1904):

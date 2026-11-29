@@ -108,6 +108,8 @@ class TermSEApp(App):
         Binding("ctrl+pagedown", "sheet(1)", show=False),
         Binding("f9", "recalc", show=False),
         Binding("ctrl+f3", "name_manager", "Names", show=False),
+        Binding("alt+f8", "macros", "Macros", show=False),
+        Binding("alt+f11", "vba_code", "VBA code", show=False),
         Binding("ctrl+t", "table", "Table", show=False),
         Binding("alt+equals_sign,alt+plus,ctrl+plus,ctrl+equals_sign", "insert", "Insert", show=False),
         Binding("alt+minus,ctrl+minus", "delete", "Delete", show=False),
@@ -138,6 +140,7 @@ class TermSEApp(App):
         self.message = ""
         self.ack_warnings: set = set()
         self._find_state = None
+        self.macro_running = False  # while True the grid shows what it showed when the macro started
 
     # ------------------------------------------------------------------ layout
 
@@ -208,6 +211,16 @@ class TermSEApp(App):
         if book.warnings:
             self.notify("This file contains things tse can't save back: " + "; ".join(book.warnings)
                         + ".\nYou'll be asked before overwriting it.", severity="warning", timeout=10)
+        if book.vba_error:
+            self.notify(f"Couldn't read this workbook's macros: {book.vba_error}", severity="warning", timeout=10)
+        elif book.vba is not None:
+            n = len(book.vba.macros())
+            if n or book.vba.errors:
+                msg = f"This workbook has {n} macro{'s' if n != 1 else ''}: Alt+F8 runs them" if n else \
+                    "This workbook has VBA code (Alt+F11 shows it)"
+                if book.vba.errors:
+                    msg += f".\ntse can't read {len(book.vba.errors)} part(s) of it; Alt+F11 shows which"
+                self.notify(msg, timeout=6)
         self.refresh_status()
 
     def _set_book(self, book, sheet=None, quiet=False):
@@ -291,6 +304,9 @@ class TermSEApp(App):
 
     def refresh_status(self):
         if self.book is None:
+            return
+        if self.macro_running:  # the workbook is being changed by another thread
+            self.query_one("#status", StatusBar).show("MACRO", self.message, "", "")
             return
         g = self.grid
         mode = "READY" if self.vi is None else self.vi.mode_label
@@ -1825,6 +1841,122 @@ class TermSEApp(App):
         if then is not None:
             then()
 
+    # ------------------------------------------------------------------ macros
+
+    def action_macros(self):
+        if self.book is None or self.macro_running:
+            return
+        if self.editing is not None and not self.commit_edit(move=None):
+            return
+        vba = self.book.vba
+        if vba is None:
+            self.notify("This workbook has no macros" + (" (only .xlsm and .xltm files can contain them)"
+                                                         if not (self.book.path or "").lower().endswith(
+                                                             (".xlsm", ".xltm")) else ""))
+            return
+        from .macros import MacroDialog
+
+        notes = []
+        if vba.errors:
+            notes.append(f"tse can't read {len(vba.errors)} part(s) of the code; macros using them stop "
+                         "with an error.")
+
+        def done(choice):
+            if not choice:
+                return
+            what, arg = choice
+            if what == "run":
+                self.run_macro(arg)
+            else:
+                self.action_vba_code(*(arg or (None, None)))
+
+        self.push_screen(MacroDialog(vba.macros(), notes), done)
+
+    def action_vba_code(self, module: str | None = None, line: int | None = None):
+        if self.book is None or self.macro_running:
+            return
+        vba = self.book.vba
+        if vba is None or not vba.sources:
+            self.notify("This workbook has no VBA code")
+            return
+        from .macros import CodeViewer
+
+        self.push_screen(CodeViewer(vba, module, line))
+
+    def run_macro(self, name: str):
+        """Run a macro in a worker thread; the grid is frozen until it finishes."""
+        if self.book is None or self.book.vba is None or self.macro_running:
+            return
+        if self.editing is not None and not self.commit_edit(move=None):
+            return
+        from .macros import RunningScreen, UIHost
+
+        host = UIHost(self)
+        g = self.grid
+        self.macro_running = True
+        self.push_screen(RunningScreen(name, host))
+        self._macro_worker(name, host, g.sheet, g.selection, g.active)
+
+    @work(thread=True, exclusive=False, group="macro")
+    def _macro_worker(self, name, host, sheet, selection, active):
+        try:
+            res = self.book.vba.run_macro(name, self.book, host, sheet, selection, active)
+        except Exception as e:  # noqa: BLE001
+            from ..vba import MacroResult
+
+            res = MacroResult(False, f"Internal error: {e}")
+        self.call_from_thread(self._macro_done, name, res, host)
+
+    def _macro_done(self, name, res, host):
+        from .macros import RunningScreen
+
+        self.macro_running = False
+        if isinstance(self.screen, RunningScreen):
+            self.pop_screen()
+        g = self.grid
+        g._frozen.clear()
+        if res.sheet is not None and res.sheet in self.book.sheets and res.sheet is not g.sheet:
+            g.show_sheet(res.sheet)
+        if res.selection and res.active is not None and res.sheet is g.sheet:
+            rect = res.selection[0]
+            r, c = res.active
+            g.anchor = (rect.r1, rect.c1)
+            g.corner = (min(rect.r2, MAX_ROW), min(rect.c2, MAX_COL))
+            g.active = (r, c)
+            g.ensure_visible(r, c)
+        self.after_change(layout=True)
+        debug = host.debug or res.debug
+        if debug:
+            self.notify("Debug.Print:\n" + "\n".join(debug[-12:]), timeout=10)
+        if res.ok:
+            self.set_message(f"Ran macro {name}" + ("" if res.changed else " (no changes)"))
+            return
+        if res.cancelled:
+            self.set_message(f"Stopped macro {name}" + (" — Ctrl+Z undoes its changes" if res.changed else ""))
+            return
+        where = ""
+        if res.where:
+            mod, proc, line = res.where
+            where = f"\n\nin {mod}.{proc}, line {line}"
+        msg = res.error + where + ("\n\nChanges made before the error are kept; Ctrl+Z undoes them."
+                                   if res.changed else "")
+
+        def done(choice):
+            if choice == "code" and res.where:
+                self.action_vba_code(res.where[0], res.where[2])
+
+        choices = [("code", "View &code"), ("ok", "OK")] if res.where else [("ok", "OK")]
+        self.push_screen(ChoiceDialog("Microsoft Visual Basic", msg, choices, default="ok"), done)
+
+    def save_from_macro(self):
+        """ThisWorkbook.Save from a macro (no questions: refuse if saving would lose something)."""
+        book = self.book
+        if book.path is None:
+            raise ValueError("The workbook has no file name yet; save it from tse first")
+        if book.warnings and book.path not in self.ack_warnings:
+            raise ValueError("Saving would lose parts of this file tse can't write back; save it from tse")
+        xlsx.save(book, book.path, active_sheet=self.grid.sheet, cursor=self.grid.active)
+
     def action_save_as(self, default: str | None = None):
         if self.editing is not None and not self.commit_edit(move=None):
             return
@@ -2020,6 +2152,11 @@ class TermSEApp(App):
         yield C("Unhide all sheets", "Show hidden sheets", self.unhide_sheets)
         yield C("Recalculate all", "Recompute every formula (F9)", self.action_recalc)
         yield C("Name manager…", "List, create, edit and delete named ranges (Ctrl+F3)", self.action_name_manager)
+        if self.book.vba is not None:
+            yield C("Run macro…", "Run one of this workbook's VBA macros (Alt+F8)", self.action_macros)
+            yield C("View VBA code", "Show the workbook's VBA modules (Alt+F11)", self.action_vba_code)
+            for m in self.book.vba.macros()[:50]:
+                yield C(f"Run macro {m.name}", f"Run the VBA Sub {m.name}", lambda n=m.name: self.run_macro(n))
         yield C("Define name…", "Name the current selection (or type a name in the address box)",
                 self.action_define_name)
         yield C("Create table…", "Make the selection (or the data around the cursor) a table (Ctrl+T)",

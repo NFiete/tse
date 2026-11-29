@@ -363,6 +363,10 @@ def _call_named(node: Func, ctx: Ctx):
     resolve = getattr(ctx.engine, "resolve_name", None)
     target = resolve(node.name, ctx.sheet, None, tables=False) if resolve is not None else None
     if target is None:
+        vba = getattr(ctx.engine, "vba", None)
+        if vba is not None and vba.has_udf(node.name):
+            # a Function from the workbook's VBA: ranges are passed as Range objects
+            return vba.call_udf(node.name, [evaluate(a, ctx) for a in node.args], ctx)
         raise Unsupported(node.name)
     f = _eval_name(ctx, target)
     if isinstance(f, ExcelError):
