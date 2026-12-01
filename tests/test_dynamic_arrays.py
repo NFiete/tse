@@ -364,10 +364,12 @@ def _plain(v):
     return v.code if isinstance(v, ExcelError) else None if v == "" else v
 
 
-@pytest.mark.parametrize("name", ["excel_groupby.xlsx", "excel_groupby2.xlsx", "excel_groupby3.xlsx"])
-def test_groupby_layouts_match_excel(name):
-    """These fixtures were saved by Excel: recalculating every GROUPBY and PIVOTBY in them
-    (and the odd LET) must reproduce the results Excel stored."""
+@pytest.mark.parametrize("name", ["excel_groupby.xlsx", "excel_groupby2.xlsx", "excel_groupby3.xlsx",
+                                  "excel_xlookup_spill.xlsx"])
+def test_recalc_matches_excel(name):
+    """These fixtures were saved by Excel: recalculating every formula in them (GROUPBY and
+    PIVOTBY layouts, XLOOKUP over a range of lookup values) must reproduce the results Excel
+    stored."""
     import os
 
     import openpyxl
@@ -382,3 +384,46 @@ def test_groupby_layouts_match_excel(name):
         got = [[_plain(book.get_value(sheet, r, c)) for c in cols] for r in rows]
         want = [[expected.cell(r, c).value for c in cols] for r in rows]
         assert got == want, sheet.name
+
+
+def test_lookups_map_over_lookup_values(ws):
+    """Like Excel 365, the lookup functions give one result per lookup value when it's a range
+    or an array (including a spill reference)."""
+    for i, (k, v) in enumerate([("a", 1), ("b", 2), ("c", 3)], 1):
+        ws[f"A{i}"] = k
+        ws[f"B{i}"] = v
+        ws[f"C{i}"] = v * 10
+    for i, k in enumerate(["c", "a", "zz"], 1):
+        ws[f"D{i}"] = k
+
+    def col(c):
+        return [_plain(ws[f"{c}{r}"]) for r in range(1, 4)]
+
+    for formula in ["=XLOOKUP(D1:D3,A1:A3,B1:B3)", "=VLOOKUP(D1:D3,A1:B3,2,FALSE)",
+                    "=XMATCH(D1:D3,A1:A3)+0", "=MATCH(D1:D3,A1:A3,0)+0"]:
+        ws["F1"] = formula
+        assert col("F") == [3, 1, "#N/A"], formula
+    ws["F1"] = '=XLOOKUP(D1:D3,A1:A3,B1:B3,"none")'
+    assert col("F") == [3, 1, "none"]
+    ws["F1"] = '=HLOOKUP({"b","a"},TRANSPOSE(A1:B3),2,FALSE)'
+    assert [ws["F1"], ws["G1"]] == [2, 1]
+    ws["F1"] = '=LOOKUP({"b";"c"},A1:A3,B1:B3)'
+    assert [ws["F1"], ws["F2"]] == [2, 3]
+    ws["F1"] = '=XLOOKUP(SORT(D1:D2),A1:A3,B1:B3)'
+    assert [ws["F1"], ws["F2"]] == [1, 3]
+    ws["H1"] = "=SORT(D1:D2)"
+    ws["F1"] = "=XLOOKUP(H1#,A1:A3,B1:B3)"
+    assert [ws["F1"], ws["F2"]] == [1, 3]
+    # A whole row per lookup value keeps only its first cell (tests/fixtures/excel_xlookup_spill.xlsx).
+    ws["F1"] = '=XLOOKUP({"a";"b"},A1:A3,B1:C3)'
+    assert [ws["F1"], ws["F2"], ws["G1"]] == [1, 2, None]
+    # if_not_found can't be a range then; an array keeps its first element.
+    ws["F1"] = '=XLOOKUP({"a";"zz"},A1:A3,B1:B3,C1:C2)'
+    assert [ws["F1"], _plain(ws["F2"])] == [1, "#VALUE!"]
+    ws["F1"] = '=XLOOKUP({"a";"zz"},A1:A3,B1:B3,{7,8})'
+    assert [ws["F1"], ws["F2"]] == [1, 7]
+    ws["F1"] = '=XLOOKUP({"a";"zz"},A1:A3,B1:B3,{7;8})'
+    assert [ws["F1"], ws["F2"]] == [1, 7]
+    # One lookup value still returns a whole row.
+    ws["F1"] = '=XLOOKUP("b",A1:A3,B1:C3)'
+    assert [ws["F1"], ws["G1"]] == [2, 20]

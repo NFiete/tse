@@ -7,7 +7,7 @@ from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP, ROUND
 
 from ...model.refs import MAX_COL, MAX_ROW
 from ..errors import DIV0, NA, NUM, VALUE, ExcelError, XLError
-from ..registry import flatten, fn, make_criterion, numbers, shaped_array, to_array
+from ..registry import flatten, fn, lifts, make_criterion, numbers, shaped_array, to_array
 from ..values import MISSING, Array, RefValue, is_number, to_int, to_number
 
 
@@ -370,52 +370,8 @@ def SUMPRODUCT(ctx, *args):
 def lifts_criteria(first: int):
     """Decorator for the *IF/*IFS functions: Excel maps them over array criteria, e.g.
     SUMIFS(sales, region, {"East","West"}) or COUNTIF(A:A, UNIQUE(A:A)) returns one result per
-    criteria element. Criteria are the args at index first, first+2, ... (ranges sit in between).
-    Multi-cell criteria ranges lift too, except in legacy formulas, where they keep their
-    implicit-intersection behaviour; array constants lift in both (SUM(COUNTIF(r,{"a","b"})))."""
-    import functools
-
-    def deco(impl):
-        @functools.wraps(impl)
-        def wrapper(ctx, *args):
-            multi = []
-            for k in range(first, len(args), 2):
-                a = args[k]
-                if isinstance(a, Array):
-                    if a.nrows * a.ncols != 1:
-                        multi.append(k)
-                elif isinstance(a, RefValue) and not a.is_cell and not ctx.legacy:
-                    multi.append(k)
-            if not multi:
-                return impl(ctx, *args)
-            arrs = [(k, shaped_array(ctx, args[k])) for k in multi]
-            nr = max(a.nrows for _, a in arrs)
-            nc = max(a.ncols for _, a in arrs)
-            rows = []
-            for i in range(nr):
-                row = []
-                for j in range(nc):
-                    el = list(args)
-                    for k, a in arrs:
-                        ii = 0 if a.nrows == 1 else i
-                        jj = 0 if a.ncols == 1 else j
-                        if ii >= a.nrows or jj >= a.ncols:
-                            el = None  # shapes don't broadcast here
-                            break
-                        el[k] = a.rows[ii][jj]
-                    if el is None:
-                        row.append(NA)
-                        continue
-                    try:
-                        row.append(impl(ctx, *el))
-                    except XLError as e:
-                        row.append(e.err)
-                rows.append(row)
-            return Array(rows)
-
-        return wrapper
-
-    return deco
+    criteria element. Criteria are the args at index first, first+2, ... (ranges sit in between)."""
+    return lifts(lambda n: range(first, n, 2))
 
 
 def criteria_pairs(ctx, pairs):

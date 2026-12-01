@@ -180,6 +180,59 @@ def scalar_arg(ctx, v):
     return None if v is MISSING else v
 
 
+def lifts_over(ctx, a) -> bool:
+    """Whether a lifting argument (see lifts) holds several values to map over."""
+    if isinstance(a, Array):
+        return a.nrows * a.ncols != 1
+    return isinstance(a, RefValue) and not a.is_cell and not ctx.legacy
+
+
+def lifts(positions: Callable[[int], object], reduce: Callable | None = None):
+    """Decorator for raw functions that Excel maps over an array in some argument positions
+    (e.g. COUNTIFS(r, {"a","b"}) or XLOOKUP(D1:D3, keys, vals) give one result per element).
+    positions(nargs) gives the indices that lift. Multi-cell ranges lift too, except in legacy
+    formulas, where they keep their implicit-intersection behaviour; array constants lift in
+    both (SUM(COUNTIF(r,{"a","b"}))). reduce(ctx, result) turns each element's result into a
+    single value, for functions that can return references or arrays."""
+    import functools
+
+    def deco(impl):
+        @functools.wraps(impl)
+        def wrapper(ctx, *args):
+            multi = [k for k in positions(len(args)) if k < len(args) and lifts_over(ctx, args[k])]
+            if not multi:
+                return impl(ctx, *args)
+            arrs = [(k, shaped_array(ctx, args[k])) for k in multi]
+            nr = max(a.nrows for _, a in arrs)
+            nc = max(a.ncols for _, a in arrs)
+            rows = []
+            for i in range(nr):
+                row = []
+                for j in range(nc):
+                    el = list(args)
+                    for k, a in arrs:
+                        ii = 0 if a.nrows == 1 else i
+                        jj = 0 if a.ncols == 1 else j
+                        if ii >= a.nrows or jj >= a.ncols:
+                            el = None  # shapes don't broadcast here
+                            break
+                        el[k] = a.rows[ii][jj]
+                    if el is None:
+                        row.append(NA)
+                        continue
+                    try:
+                        v = impl(ctx, *el)
+                        row.append(reduce(ctx, v) if reduce else v)
+                    except XLError as e:
+                        row.append(e.err)
+                rows.append(row)
+            return Array(rows)
+
+        return wrapper
+
+    return deco
+
+
 def vector(ctx, v) -> list:
     """Flatten a 1-D range/array to a list (row-major)."""
     return list(to_array(ctx, v).flat())

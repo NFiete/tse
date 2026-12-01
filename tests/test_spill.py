@@ -305,6 +305,7 @@ def test_legacy_criteria_ranges_intersect(tmp_path):
         w.cell(i, 1, v)
     w["B3"] = "=COUNTIF(A1:A4,A1:A4)"  # row 3 -> criteria A3 ("a")
     w["C1"] = '=SUM(COUNTIF(A1:A4,{"a","c"}))'
+    w["D3"] = "=MATCH(A1:A4,A1:A4,0)"  # lookups too: row 3 -> lookup A3 ("a")
     p = str(tmp_path / "legacy_crit.xlsx")
     wb.save(p)
     book = xlsx.load(p)
@@ -312,6 +313,7 @@ def test_legacy_criteria_ranges_intersect(tmp_path):
     book.recalc_all()
     assert book.get_value(s, 3, 2) == 2 and book.get_value(s, 4, 2) is None
     assert book.get_value(s, 1, 3) == 3
+    assert book.get_value(s, 3, 4) == 1 and book.get_value(s, 4, 4) is None
     assert not s.spill.anchors
 
 

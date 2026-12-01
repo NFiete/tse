@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ...model.refs import MAX_COL, MAX_ROW, col_letter, quote_sheet
 from ..errors import CALC, NA, NUM, REF, VALUE, ExcelError, XLError
-from ..registry import fn, lookup_equal, scalar_arg, shaped_array, to_array, to_scalar, wild_matcher
+from ..registry import fn, lifts, lifts_over, lookup_equal, scalar_arg, shaped_array, to_array, to_scalar, wild_matcher
 from ..values import MISSING, Array, RefValue, compare, to_bool, to_int, to_number, to_text, type_rank
 
 
@@ -36,6 +36,36 @@ def _exact_index(keys, x, reverse=False):
     return None
 
 
+def _single(ctx, v):
+    """One element of an XLOOKUP mapped over several lookup values: a reference becomes its
+    value, and a row or column result keeps only its first cell (as Excel does)."""
+    if isinstance(v, RefValue):
+        v = ctx.engine.get_value(v.sheet, v.r1, v.c1)
+        return 0 if v is None else v
+    if isinstance(v, Array):
+        return v.rows[0][0] if v.rows and v.rows[0] else 0
+    return v
+
+
+def _scalar_not_found(impl):
+    """Mapped over several lookup values, XLOOKUP's if_not_found must be a single value: Excel
+    gives #VALUE! for the lookups that fall back on a multi-cell range, while an array keeps
+    its first element (like any other nested result, see _single)."""
+    import functools
+
+    @functools.wraps(impl)
+    def wrapper(ctx, x, look, ret, not_found=MISSING, *rest):
+        if isinstance(not_found, RefValue) and not not_found.is_cell and lifts_over(ctx, x):
+            not_found = VALUE
+        return impl(ctx, x, look, ret, not_found, *rest)
+
+    return wrapper
+
+
+# Lookups map over an array (or, outside legacy formulas, a multi-cell range) of lookup values.
+lifts_lookup = lifts(lambda n: (0,))
+
+
 def _lookup_value(ctx, x):
     x = scalar_arg(ctx, x)
     if x is None:
@@ -56,6 +86,7 @@ def _arr_get(arr: Array, i, j):
 
 
 @fn("VLOOKUP", kind="raw", min_args=3, max_args=4)
+@lifts_lookup
 def VLOOKUP(ctx, x, table, col, approx=_OMITTED):
     x = _lookup_value(ctx, x)
     arr = to_array(ctx, table)
@@ -75,6 +106,7 @@ def VLOOKUP(ctx, x, table, col, approx=_OMITTED):
 
 
 @fn("HLOOKUP", kind="raw", min_args=3, max_args=4)
+@lifts_lookup
 def HLOOKUP(ctx, x, table, row, approx=_OMITTED):
     x = _lookup_value(ctx, x)
     arr = to_array(ctx, table)
@@ -103,6 +135,7 @@ def _vector(ctx, v) -> list:
 
 
 @fn("MATCH", kind="raw", min_args=2, max_args=3)
+@lifts_lookup
 def MATCH(ctx, x, arr, mtype=_OMITTED):
     x = _lookup_value(ctx, x)
     keys = _vector(ctx, arr)
@@ -144,6 +177,8 @@ def _xmatch_index(keys, x, match_mode, search_mode):
 
 
 @fn("XLOOKUP", kind="raw", min_args=3, max_args=6)
+@_scalar_not_found
+@lifts(lambda n: (0,), reduce=_single)
 def XLOOKUP(ctx, x, look, ret, not_found=MISSING, match_mode=MISSING, search_mode=MISSING):
     x = _lookup_value(ctx, x)
     larr = to_array(ctx, look)
@@ -171,6 +206,7 @@ def XLOOKUP(ctx, x, look, ret, not_found=MISSING, match_mode=MISSING, search_mod
 
 
 @fn("XMATCH", kind="raw", min_args=2, max_args=4)
+@lifts_lookup
 def XMATCH(ctx, x, arr, match_mode=MISSING, search_mode=MISSING):
     x = _lookup_value(ctx, x)
     keys = _vector(ctx, arr)
@@ -183,6 +219,7 @@ def XMATCH(ctx, x, arr, match_mode=MISSING, search_mode=MISSING):
 
 
 @fn("LOOKUP", kind="raw", min_args=2, max_args=3)
+@lifts_lookup
 def LOOKUP(ctx, x, look, result=MISSING):
     x = _lookup_value(ctx, x)
     larr = to_array(ctx, look)
