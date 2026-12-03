@@ -1158,6 +1158,29 @@ class Workbook:
         c2 = rect.c2 if rect.c2 < MAX_COL else max(rect.c1, sheet.max_col)
         return Rect(rect.r1, rect.c1, r2, c2)
 
+    def data_end(self, sheet: Sheet, rect: Rect, across: bool = False) -> int:
+        """Last row (or column, if `across`) of the data that starts at the top (left) of rect.
+
+        The result keeps the last filled row inside rect, then grows through any contiguous
+        filled rows below it (as Ctrl+Down would). Cells holding "" count as empty."""
+        def filled(i):
+            for j in (range(rect.r1, rect.r2 + 1) if across else range(rect.c1, rect.c2 + 1)):
+                v = self.get_value(sheet, j, i) if across else self.get_value(sheet, i, j)
+                if v is not None and v != "":
+                    return True
+            return False
+
+        start, end = (rect.c1, rect.c2) if across else (rect.r1, rect.r2)
+        limit = sheet.max_col if across else sheet.max_row
+        last = start
+        for i in range(min(end, limit), start, -1):
+            if filled(i):
+                last = i
+                break
+        while last < limit and filled(last + 1):
+            last += 1
+        return last
+
     # ------------------------------------------------------------------ styles
 
     def toggle_font(self, sheet: Sheet, rect: Rect, attr: str):

@@ -212,7 +212,8 @@ def _refresh(book, names: set[str], extra_keys=()):
     book.modified = True
 
 
-def set_name(book, name: str, refers_to: str, scope, sheet, old: tuple | None = None) -> NameInfo:
+def set_name(book, name: str, refers_to: str, scope, sheet, old: tuple | None = None,
+             label: str | None = None) -> NameInfo:
     """Create a name, or edit one (old=(old_name, old_scope)); renaming updates formulas.
 
     `sheet` anchors unqualified references in refers_to. Raises ValueError."""
@@ -247,7 +248,7 @@ def set_name(book, name: str, refers_to: str, scope, sheet, old: tuple | None = 
                 cell._value = text
         _refresh(book, involved, texts.keys())
 
-    label = "Edit name" if old else "Define name"
+    label = label or ("Edit name" if old else "Define name")
     book.undo.push(UndoEntry(label, lambda: apply(before, renamed), lambda: apply(after, new_texts)))
     return NameInfo(name, scope, to_display("=" + attr))
 
@@ -265,6 +266,33 @@ def delete_name(book, name: str, scope):
         _refresh(book, {name})
 
     book.undo.push(UndoEntry("Delete name", lambda: apply(before), lambda: apply(None)))
+
+
+def fit_to_data(book, name: str, scope, sheet) -> tuple[NameInfo, str]:
+    """Resize a named range so it ends where its data does. Returns (new info, old refers_to).
+
+    The top-left corner stays put. A one-row range grows or shrinks across; anything else
+    down. Raises ValueError if the name isn't a plain range or nothing changes."""
+    from .refs import MAX_COL, MAX_ROW, Rect
+
+    key = find(book, name, scope)
+    if key is None:
+        raise ValueError(f"No name '{name}'")
+    old = to_display("=" + (_store(book, scope)[key].attr_text or ""))
+    target = resolve_rect(book, key, scope or sheet)
+    if target is None:
+        raise ValueError(f"{key} doesn't refer to a range")
+    tsheet, rect = target
+    across = rect.rows == 1 and rect.cols > 1
+    if (rect.c2 >= MAX_COL) if across else (rect.r2 >= MAX_ROW):
+        raise ValueError(f"{key} already covers whole {'rows' if across else 'columns'}")
+    end = book.data_end(tsheet, rect, across)
+    new = Rect(rect.r1, rect.c1, rect.r2, end) if across else Rect(rect.r1, rect.c1, end, rect.c2)
+    if new == rect:
+        raise ValueError(f"{key} already fits its data ({old[1:]})")
+    info = set_name(book, key, selection_ref(tsheet, new), scope, tsheet, old=(key, scope),
+                    label="Fit name to data")
+    return info, old
 
 
 def resolve_rect(book, name: str, sheet):

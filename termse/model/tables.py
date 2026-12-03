@@ -622,6 +622,26 @@ def resize(book, hit: TableHit, rect: Rect):
             set_totals(book, find_table(book, t.displayName), True)
 
 
+def expand_down(book, hit: TableHit) -> int:
+    """Grow a table down over the filled rows just below it. Returns how many rows it gained.
+
+    Calculated columns are filled into the new rows where their cells are empty."""
+    t, g, sheet = hit.table, hit.g, hit.sheet
+    if g.tot:
+        raise ValueError(f"{hit.name} has a totals row: turn it off first, then expand the table")
+    end = book.data_end(sheet, Rect(g.r2, g.c1, g.r2, g.c2))
+    if end == g.r2:
+        raise ValueError(f"There's no data just below {hit.name}")
+    new = Rect(g.r1, g.c1, end, g.c2)
+    other = _overlaps_other(book, sheet, new, exclude=t)
+    if other is not None:
+        raise ValueError(f"{hit.name} would run into table {other.name} (rows {g.r2 + 1}-{end})")
+    with book.transaction("Expand table", (sheet.name, new)):
+        resize(book, hit, new)
+        _fill_calculated(book, find_table(book, t.displayName), range(g.r2 + 1, end + 1))
+    return end - g.r2
+
+
 def _a1_for(book, sr: StructRef, home_sheet, r, c, formula_sheet) -> str:
     res = resolve(book, sr, home_sheet, r, c)
     if isinstance(res, ExcelError):

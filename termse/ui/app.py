@@ -1489,6 +1489,45 @@ class TermSEApp(App):
         self.set_message(f"Deleted name {info.name}")
         self.after_change()
 
+    def fit_name_command(self):
+        """Fit the named range at the cursor to its data, or pick which name to fit."""
+        if not self._need_grid():
+            return
+        g = self.grid
+        r, c = g.active
+        ranged, here = [], []
+        for info in names.list_names(self.book):
+            if info.scope is not None and info.scope is not g.sheet:
+                continue
+            target = names.resolve_rect(self.book, info.name, g.sheet)
+            if target is None:
+                continue
+            ranged.append((info, target))
+            s, rect = target
+            if s is g.sheet and rect.r1 <= r <= rect.r2 and rect.c1 <= c <= rect.c2:
+                here.append((info, target))
+        if len(here) == 1:
+            self.fit_name(here[0][0])
+            return
+        choices = here or ranged
+        if not choices:
+            self.notify("There are no named ranges to fit (Ctrl+F3 opens the Name Manager)", severity="warning")
+            return
+        self.search_commands(
+            [(info.name, lambda info=info: self.fit_name(info), f"{info.refers_to[1:]} ({info.scope_label})")
+             for info, _ in choices],
+            placeholder="Fit which named range to its data?")
+
+    def fit_name(self, info) -> bool:
+        try:
+            new, old = names.fit_to_data(self.book, info.name, info.scope, self.grid.sheet)
+        except ValueError as e:
+            self.notify(str(e), severity="warning", markup=False)
+            return False
+        self.set_message(f"{new.name} now refers to {new.refers_to[1:]} (was {old[1:]})")
+        self.after_change()
+        return True
+
     def goto_name(self, info) -> bool:
         target = names.resolve_rect(self.book, info.name, info.scope or self.grid.sheet)
         if target is None:
@@ -1603,10 +1642,23 @@ class TermSEApp(App):
 
         self.push_screen(TableDialog(submit, name, hit.g.rect.a1(), editing=True, totals=bool(hit.g.tot)), done)
 
+    def _table_above(self):
+        """A table that expanding down would grow over the cursor (the cursor is in data below it)."""
+        g = self.grid
+        r, c = g.active
+        for hit in self.book.table_index().by_sheet.get(g.sheet, ()):
+            tg = hit.g
+            if not tg.tot and tg.c1 <= c <= tg.c2 and r > tg.r2 and \
+                    self.book.data_end(g.sheet, Rect(tg.r2, tg.c1, tg.r2, tg.c2)) >= r:
+                return hit
+        return None
+
     def table_command(self, what: str):
         if not self._need_grid():
             return
         hit = self._table_here()
+        if hit is None and what == "expand":
+            hit = self._table_above()
         if hit is None:
             self.notify("The cursor isn't in a table", severity="warning")
             return
@@ -1620,6 +1672,10 @@ class TermSEApp(App):
             elif what == "delete":
                 tables.delete_table(self.book, hit)
                 self.set_message(f"Deleted table {hit.name}")
+            elif what == "expand":
+                n = tables.expand_down(self.book, hit)
+                hit = tables.find_table(self.book, hit.name)
+                self.set_message(f"Expanded {hit.name} by {n} row{'s' if n != 1 else ''} to {hit.table.ref}")
             elif what == "select":
                 self._select(hit.g.data_rect)
             elif what == "column":
@@ -2022,9 +2078,15 @@ class TermSEApp(App):
         yield C("Name manager…", "List, create, edit and delete named ranges (Ctrl+F3)", self.action_name_manager)
         yield C("Define name…", "Name the current selection (or type a name in the address box)",
                 self.action_define_name)
+        yield C("Fit named range to data", "Grow or shrink the named range at the cursor (or one you pick) "
+                "to end where its data does", self.fit_name_command)
         yield C("Create table…", "Make the selection (or the data around the cursor) a table (Ctrl+T)",
                 self.create_table_dialog)
-        if self._table_here() is not None:
+        here = self._table_here()
+        if here is not None or self._table_above() is not None:
+            yield C("Table: expand down to data", "Grow the table over the filled rows just below it",
+                    lambda: self.table_command("expand"))
+        if here is not None:
             yield C("Table settings…", "Rename or resize the table at the cursor, totals row (Ctrl+T)",
                     self.edit_table_dialog)
             yield C("Table: toggle totals row", "Show or hide the totals row below the table",

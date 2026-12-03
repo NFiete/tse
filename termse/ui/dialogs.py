@@ -296,10 +296,12 @@ HELP_TEXT = """\
                                 (or click the [-] / [+] buttons and level numbers)
   Ctrl+F / Ctrl+H               find / replace
   F9                            recalculate everything
-  Ctrl+F3                       name manager: create, edit, delete named ranges
+  Ctrl+F3                       name manager: create, edit, delete named ranges, fit one
+                                to its data (f; also "Fit named range to data" in Ctrl+P)
   Ctrl+T                        make the selection a table, or edit the table at the cursor
                                 (name, range, totals row, convert to range); formulas can use
-                                Table1\\[Column], Table1\\[#Totals] and \\[@Column] inside the table
+                                Table1\\[Column], Table1\\[#Totals] and \\[@Column] inside the table;
+                                Ctrl+P "Table: expand down to data" takes in rows added below it
 
 [b]Files[/b]
   Ctrl+S / F12                  save / save as  (.xlsx, .xlsm, .csv)
@@ -522,6 +524,7 @@ class NameManagerDialog(ModalScreen):
         Binding("e", "edit", "Edit", show=False),
         Binding("delete,d", "delete", "Delete", show=False),
         Binding("g", "goto", "Go to", show=False),
+        Binding("f", "fit", "Fit to data", show=False),
     ]
 
     def __init__(self, app_ref):
@@ -541,6 +544,7 @@ class NameManagerDialog(ModalScreen):
                 yield Button("Edit… (e)", id="edit")
                 yield Button("Delete (d)", id="delete")
                 yield Button("Go to (g)", id="goto")
+                yield Button("Fit (f)", id="fit", tooltip="Resize the range to end where its data does")
                 yield Button("Close", variant="primary", id="close")
 
     def on_mount(self):
@@ -603,6 +607,12 @@ class NameManagerDialog(ModalScreen):
         self.app.push_screen(ChoiceDialog("Delete name", f"Delete the name '{info.name}'? Formulas that use it "
                                                          "will show #NAME?. (Ctrl+Z undoes this.)",
                                           [("delete", "&Delete"), ("cancel", "Cancel")], default="cancel"), done)
+
+    @on(Button.Pressed, "#fit")
+    def action_fit(self):
+        info = self._current()
+        if info is not None and self._app.fit_name(info):
+            self.reload(select=info.name)
 
     @on(Button.Pressed, "#goto")
     def action_goto(self):

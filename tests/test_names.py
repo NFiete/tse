@@ -149,3 +149,46 @@ def test_sheet_scoped_names_follow_structural_edits(setup):
     assert other.ws.defined_names["Far"].attr_text == "Data!$A$2"
     assert ws["C1"] == 20
     assert b.get_value(other, 1, 1) == 10
+
+
+def _put(book, sheet, cells: dict):
+    """Write cells without any table auto-expansion (as a paste or a loaded file would)."""
+    from termse.model.refs import parse_addr
+
+    with book.transaction("put", None):
+        for a1, v in cells.items():
+            book.set_raw(sheet, *parse_addr(a1), v)
+
+
+def test_fit_to_data_grows_and_shrinks(ws):
+    b, s = ws.book, ws.sheet
+    _put(b, s, {f"A{i}": i for i in range(1, 6)} | {"A8": 100})  # gap, then a total
+    names.set_name(b, "Vals", "$A$1:$A$3", None, s)
+    ws["C1"] = "=SUM(Vals)"
+    assert ws["C1"] == 6
+    info, old = names.fit_to_data(b, "vals", None, s)
+    assert (info.name, info.refers_to, old) == ("Vals", "=Sheet!$A$1:$A$5", "=Sheet!$A$1:$A$3")
+    assert ws["C1"] == 15  # stops at the gap, so the total in A8 isn't included
+    with pytest.raises(ValueError, match="already fits"):
+        names.fit_to_data(b, "Vals", None, s)
+    names.set_name(b, "Vals", "$A$1:$A$20", None, s, old=("Vals", None))
+    assert names.fit_to_data(b, "Vals", None, s)[0].refers_to == "=Sheet!$A$1:$A$8"  # keeps rows inside
+    b.do_undo()
+    assert names.list_names(b)[0].refers_to == "=Sheet!$A$1:$A$20"
+
+
+def test_fit_to_data_shapes(ws):
+    b, s = ws.book, ws.sheet
+    _put(b, s, {"B2": "Jan", "C2": "Feb", "D2": "Mar", "B3": 1, "C3": 2, "C4": 3, "B5": ""})
+    names.set_name(b, "Months", "$B$2:$C$2", None, s)  # one row: fits across
+    assert names.fit_to_data(b, "Months", None, s)[0].refers_to == "=Sheet!$B$2:$D$2"
+    names.set_name(b, "Cell", "$C$3", None, s)  # one cell: fits down
+    assert names.fit_to_data(b, "Cell", None, s)[0].refers_to == "=Sheet!$C$3:$C$4"
+    names.set_name(b, "Grid", "$B$3:$C$10", None, s)
+    assert names.fit_to_data(b, "Grid", None, s)[0].refers_to == "=Sheet!$B$3:$C$4"  # "" counts as empty
+    names.set_name(b, "Col", "$A:$A", None, s)
+    with pytest.raises(ValueError, match="whole columns"):
+        names.fit_to_data(b, "Col", None, s)
+    names.set_name(b, "Rate", "0.25", None, s)
+    with pytest.raises(ValueError, match="doesn't refer to a range"):
+        names.fit_to_data(b, "Rate", None, s)

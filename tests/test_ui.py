@@ -395,3 +395,41 @@ async def test_save_as_csv_asks_and_failed_save_keeps_path(tmp_path):
         await pilot.pause(0.05)
         assert app.book.path == csv_path
         assert (tmp_path / "out.csv").read_text().strip() == "2"
+
+
+@pytest.mark.asyncio
+async def test_fit_name_and_expand_table_commands():
+    from termse.model import names, tables
+    from termse.model.refs import Rect
+    from termse.ui.dialogs import NameManagerDialog
+
+    app = TermSEApp()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await _ready(app, pilot)
+        b, s = app.book, app.grid.sheet
+        with b.transaction("put", None):
+            for r in range(1, 6):
+                b.set_raw(s, r, 1, r)
+            for r, row in enumerate([["Item", "Qty"], ["a", 1], ["b", 2], ["c", 3]], 1):
+                for c, x in enumerate(row, 3):
+                    b.set_raw(s, r, c, x)
+        names.set_name(b, "Vals", "$A$1:$A$2", None, s)
+        tables.create(b, s, Rect(1, 3, 2, 4))
+        app.grid.set_cursor(1, 1)
+        app.fit_name_command()  # the cursor is in Vals
+        assert names.list_names(b)[0].refers_to == "=Sheet!$A$1:$A$5"
+        names.set_name(b, "Vals", "$A$1:$A$2", None, s, old=("Vals", None))
+        await pilot.press("ctrl+f3")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, NameManagerDialog)
+        await pilot.press("f")
+        await pilot.pause(0.1)
+        assert names.list_names(b)[0].refers_to == "=Sheet!$A$1:$A$5"
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+        app.grid.set_cursor(4, 3)  # in the data below the table
+        titles = [c.title for c in app.get_system_commands(app.screen)]
+        assert "Table: expand down to data" in titles and "Fit named range to data" in titles
+        app.table_command("expand")
+        assert tables.find_table(b, "Table1").g.rect == Rect(1, 3, 4, 4)
+        assert app.message == "Expanded Table1 by 2 rows to C1:D4"

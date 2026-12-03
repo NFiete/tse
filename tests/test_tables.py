@@ -544,3 +544,29 @@ async def test_ui_create_and_edit_table():
         assert target == (sheet, Rect(2, 2, 3, 2))
         await pilot.press("ctrl+z")
         assert tables.find_table(book, "Table1") is not None and not tables.find_table(book, "Table1").g.tot
+
+
+def test_expand_down(sales):
+    ws = sales
+    b, s = ws.book, ws.sheet
+    ws["D1"] = "Total"
+    ws["D2"] = "=[@Qty]*[@Price]"  # becomes a calculated column
+    ws["F1"] = "=SUM(Table1[Qty])"
+    assert ws["F1"] == 12
+    with b.transaction("paste", None):  # pasted below the table: no auto-expansion
+        for r, row in enumerate([["kiwi", 1, 2], ["plum", 3, 4]], 5):
+            for c, x in enumerate(row, 1):
+                b.set_raw(s, r, c, x)
+        b.set_raw(s, 8, 2, 99)  # after a gap: not part of the table
+    assert _table(b).g.rect == Rect(1, 1, 4, 4)
+    assert tables.expand_down(b, _table(b)) == 2
+    assert _table(b).g.rect == Rect(1, 1, 6, 4)
+    assert ws["F1"] == 16 and ws["D6"] == 12  # calculated column filled into the new rows
+    with pytest.raises(ValueError, match="no data just below"):
+        tables.expand_down(b, _table(b))
+    b.do_undo()
+    assert _table(b).g.rect == Rect(1, 1, 4, 4) and ws["F1"] == 12 and ws["D6"] is None
+    b.do_undo()  # the paste
+    tables.set_totals(b, _table(b), True)
+    with pytest.raises(ValueError, match="totals row"):
+        tables.expand_down(b, _table(b))
