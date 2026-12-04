@@ -4,6 +4,10 @@ Turned on with `tse --vi`, "Use vi keys" in the command palette, or `:set vi`; t
 remembered in the settings file. The grid passes every key to `ViKeys.handle` first; keys it
 doesn't claim (Enter, Tab, F2, Delete, Shift/Ctrl+arrows, Alt+…, most Ctrl+… shortcuts) keep their
 Excel meaning. Editing a cell is "insert mode": Esc there confirms the edit instead of cancelling it.
+
+User mappings ("keymap" in the settings file, see `keymap.py`) are matched first, like Vim with
+`notimeout`: keys that could still become a mapping wait in `mbuf`; once they can't, the longest
+mapped prefix runs and the rest are replayed with their normal meaning.
 """
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ from textual import events
 
 from ..model import structure
 from ..model.refs import MAX_COL, MAX_ROW, Rect, addr
+from . import keymap
 
 # One-key motions: name -> (kind, args). See ViKeys._target.
 _STEPS = {
@@ -40,10 +45,15 @@ class ViKeys:
         self.reg: tuple[str, int] | None = None  # ("row"|"col", n) when the last yank was whole rows/cols
         self.marks: dict[str, tuple] = {}
         self.last_search: tuple[str, int] | None = None  # (text, direction)
+        self.mbuf: list[str] = []  # keys typed so far of what may be a user mapping
 
     @property
     def showcmd(self) -> str:
-        return self.count + self.pending
+        return self.count + self.pending + keymap.describe(self.mbuf)
+
+    @property
+    def map_mode(self) -> str:
+        return "visual" if self.visual else "normal"
 
     @property
     def mode_label(self) -> str:
@@ -54,10 +64,26 @@ class ViKeys:
     def handle(self, event: events.Key) -> bool:
         """Handle a key pressed on the grid. Returns True if it was consumed."""
         key = event.key
-        if key.startswith(("alt+", "super+", "meta+")) or key == "shift+space":
-            return False
         ch = event.character
-        tok = ch if (event.is_printable and ch and not key.startswith("ctrl+")) else key
+        mods = keymap.norm_key(key).split("+")[:-1] if "+" in key[:-1] else []
+        printable = bool(event.is_printable and ch and key != "shift+space"
+                         and not set(mods) - {"shift"})
+        tok = ch if printable else (keymap.norm_key(key) if mods else key)
+        if self.mbuf or (not self.pending and self.app.keymap.starts(self.map_mode, tok)):
+            if tok == "escape":
+                self.mbuf.clear()
+                self._reset()
+            else:
+                self.mbuf.append(tok)
+                self._resolve()
+                self._status()
+            return True
+        return self._key(tok, printable)
+
+    def _key(self, tok: str, printable: bool) -> bool:
+        """The built-in meaning of a key (tok: the character typed, or the key's name)."""
+        if tok.startswith(("alt+", "super+", "meta+")) or tok == "shift+space":
+            return False
         if tok == "escape":
             if self.visual or self.showcmd:
                 self.exit_visual()
@@ -82,7 +108,60 @@ class ViKeys:
         n, has = self._take_count()
         handled = self._single(tok, n, has)
         self._status()
-        return handled or (event.is_printable and not key.startswith("ctrl+"))
+        return handled or printable
+
+    # ------------------------------------------------------------------ user mappings
+
+    def _resolve(self):
+        """Run what the keys in mbuf mean now: a mapping, their normal meaning, or wait for more."""
+        app = self.app
+        screen = app.screen
+        while self.mbuf:
+            if app.editing is not None:  # a replayed key started an edit: the rest is typed
+                text = "".join(t for t in self.mbuf if len(t) == 1)
+                self.mbuf.clear()
+                if text:
+                    app.formula.insert_text_at_cursor(text)
+                return
+            if app.screen is not screen:  # a dialog opened: drop the rest
+                self.mbuf.clear()
+                return
+            if self.pending:  # a replayed key was a prefix such as g: it takes the next key
+                self._replay(self.mbuf.pop(0))
+                continue
+            mode = self.map_mode
+            seq = tuple(self.mbuf)
+            cmd, longer = app.keymap.match(mode, seq)
+            if longer:
+                return
+            if cmd is not None:
+                self.mbuf.clear()
+                self._run_mapping(cmd)
+                continue
+            for n in range(len(seq) - 1, 0, -1):
+                cmd = app.keymap.match(mode, seq[:n])[0]
+                if cmd is not None:
+                    del self.mbuf[:n]
+                    self._run_mapping(cmd)
+                    break
+            else:
+                self._replay(self.mbuf.pop(0))
+
+    def _run_mapping(self, cmd: str):
+        self.count = ""
+        self.exit_visual(collapse=False)
+        self.app.run_mapped(cmd)
+
+    def _replay(self, tok: str):
+        """Give a key held back for a mapping its normal meaning."""
+        if self._key(tok, len(tok) == 1):
+            return
+        app = self.app
+        ab = app.active_bindings.get(tok)
+        if ab is not None and ab.enabled:
+            app.call_later(app.run_action, ab.binding.action, ab.node)
+        else:
+            self.g.special_key(tok)
 
     def _take_count(self) -> tuple[int, bool]:
         has = bool(self.count)
@@ -93,6 +172,7 @@ class ViKeys:
     def _reset(self):
         self.count = ""
         self.pending = ""
+        self.mbuf.clear()
         self._status()
 
     def _status(self):

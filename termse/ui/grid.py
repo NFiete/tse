@@ -16,6 +16,7 @@ from ..format.style import CellLook, StyleResolver, contrast
 from ..formula.errors import ExcelError
 from ..model import outline
 from ..model.refs import MAX_COL, MAX_ROW, Rect, col_letter, parse_addr
+from . import keymap
 from .theme import DARK, Palette
 
 
@@ -583,20 +584,32 @@ class Grid(Widget, can_focus=True):
             return
         if vi is not None and event.key == "backspace":
             return
+        if vi is None and self.app.editing is None:
+            cmd = self.app.keymap.excel.get(keymap.norm_key(event.key))
+            if cmd is not None:
+                event.stop()
+                event.prevent_default()
+                self.app.run_mapped(cmd)
+                return
         if vi is None and event.is_printable and event.character and not any(
                 event.key.startswith(m) for m in ("ctrl+", "alt+", "super+", "meta+")):
             event.stop()
             event.prevent_default()
             self.app.start_edit(initial=event.character, mode="enter")
-        elif event.key == "f2":
+        elif self.special_key(event.key):
             event.stop()
+
+    def special_key(self, key: str) -> bool:
+        """F2, Backspace and Delete on the grid (not bindings). Returns True if key was one of them."""
+        if key == "f2":
             self.app.start_edit(mode="edit")
-        elif event.key == "backspace":
-            event.stop()
+        elif key == "backspace":
             self.app.start_edit(initial="", mode="enter")
-        elif event.key == "delete":
-            event.stop()
+        elif key == "delete":
             self.app.action_clear()
+        else:
+            return False
+        return True
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         h = self.hit(event.x, event.y)

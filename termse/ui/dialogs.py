@@ -311,6 +311,8 @@ HELP_TEXT = """\
 [b]Everything else[/b]
   Ctrl+P opens the command palette: number formats, alignment, colors, column widths,
   hide/unhide, grouping, freeze panes, sorting, sheet management, light/dark grid and more.
+  Map your own keys to any of its commands with "keymap" in ~/.config/tse/settings.json
+  (see docs/keyboard.md), e.g. "normal": {"<space>ff": "Go to sheet"}.
 """
 
 
@@ -353,15 +355,16 @@ class HelpScreen(ModalScreen):
     """
     BINDINGS = [Binding("escape,f1,q", "close", show=False)]
 
-    def __init__(self, vi: bool = False):
+    def __init__(self, vi: bool = False, extra: str = ""):
         super().__init__()
         self._vi = vi
+        self._extra = extra
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label("tse — keyboard reference", classes="title")
             with VerticalScroll(id="helpbody"):
-                yield Static((VI_HELP_TEXT if self._vi else "") + HELP_TEXT)
+                yield Static(self._extra + (VI_HELP_TEXT if self._vi else "") + HELP_TEXT)
             with Horizontal(classes="buttons"):
                 yield Button("Close", variant="primary", id="close")
 

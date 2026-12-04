@@ -1,6 +1,7 @@
 """The tse Textual application."""
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from ..model.refs import MAX_COL, MAX_ROW, Rect, addr, col_letter, quote_sheet
 from .dialogs import (
     ChoiceDialog, FindDialog, HelpScreen, InputDialog, NameEditDialog, NameManagerDialog, TableDialog,
 )
+from . import keymap
 from .grid import Grid
 from .theme import DARK, LIGHT
 from .vi import ViKeys
@@ -124,8 +126,10 @@ class TermSEApp(App):
     def __init__(self, path: str | None = None, sheet: str | None = None, vi: bool | None = None):
         """vi: use vi-style keys; None means the saved preference."""
         super().__init__()
+        prefs = settings.load()
         if vi is None:
-            vi = settings.load().get("keys") == "vi"
+            vi = prefs.get("keys") == "vi"
+        self.keymap = keymap.Keymap.from_settings(prefs)
         self.vi: ViKeys | None = ViKeys(self) if vi else None
         self.path_arg = path
         self.sheet_arg = sheet
@@ -161,6 +165,7 @@ class TermSEApp(App):
 
     def on_mount(self):
         self.theme = "textual-dark"
+        self._keymap_errors()
         path = self.path_arg
         if path and os.path.exists(path):
             self.message = f"Opening {os.path.basename(path)}…"
@@ -1966,7 +1971,40 @@ class TermSEApp(App):
         self._confirm_discard(self.exit)
 
     def action_help(self):
-        self.push_screen(HelpScreen(vi=self.vi is not None))
+        self.push_screen(HelpScreen(vi=self.vi is not None, extra=self.keymap.help_text(self.vi is not None)))
+
+    # ------------------------------------------------------------------ user key mappings
+
+    def _keymap_errors(self):
+        if self.keymap.errors:
+            self.notify("Problems in the key mappings (" + settings.path() + "):\n"
+                        + "\n".join(self.keymap.errors), severity="warning", timeout=10, markup=False)
+
+    def reload_keymap(self):
+        self.keymap = keymap.Keymap.from_settings(settings.load())
+        if self.vi is not None:
+            self.vi.mbuf.clear()
+        self._keymap_errors()
+        n = len(self.keymap)
+        self.set_message(f"Loaded {n} key mapping{'s' if n != 1 else ''}")
+
+    def run_mapped(self, spec: str):
+        """Run what a user key mapping names: a command palette entry by title, or a : command."""
+        if spec.startswith(":"):
+            if self.vi is None:
+                self.notify(f"{spec}: : commands need vi keys", severity="error", markup=False)
+            else:
+                self.vi.ex(spec[1:])
+            return
+        want = keymap.normalize_title(spec)
+        for cmd in self.get_system_commands(self.screen):
+            if keymap.normalize_title(cmd.title) == want:
+                result = cmd.callback()
+                if inspect.isawaitable(result):
+                    self.run_worker(result)
+                return
+        self.notify(f"No command \"{spec}\" here (key mappings name command palette entries)",
+                    severity="warning", markup=False)
 
     # ------------------------------------------------------------------ vi keys
 
@@ -2113,6 +2151,7 @@ class TermSEApp(App):
             yield C("Use Excel keys", "Typing replaces the cell, arrows move (remembered)",
                     lambda: self.set_vi(False))
         yield C("Keyboard help", "Show keyboard shortcuts (F1)", self.action_help)
+        yield C("Reload key mappings", f"Re-read \"keymap\" from {settings.path()}", self.reload_keymap)
         yield from super().get_system_commands(screen)
 
 
