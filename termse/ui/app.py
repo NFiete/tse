@@ -1892,14 +1892,60 @@ class TermSEApp(App):
         self.run_worker(partial(self._pipe_worker, opts, data, env, target), thread=True, group="pipe",
                         exit_on_error=False)
 
-    def _pipe_worker(self, opts, data, env, target):
+    def _pipe_worker(self, opts, data, env, target, reading=False):
         try:
             result = pipe.run_captured(opts.command, data, env)
         except OSError as e:
             result = (-1, "", str(e))
-        self.call_from_thread(self._pipe_done, opts, result, target)
+        self.call_from_thread(self._pipe_done, opts, result, target, reading)
 
-    def _pipe_done(self, opts, result, target):
+    def shell(self, cmd: str):
+        """Run a shell command in the terminal (vi's :!cmd), with the TSE_* variables set."""
+        if self.editing is not None and not self.commit_edit(move=None):
+            return
+        cmd = cmd.strip()
+        if not cmd:
+            self.notify("!: no command given", severity="error", markup=False)
+            return
+        env = self._shell_env()
+        try:
+            with self.suspend():
+                rc = pipe.run_in_terminal(cmd, None, env)
+        except SuspendNotSupported:  # no terminal to hand over (e.g. tests): run it in the background
+            self.set_message(f"Running {cmd}…")
+            self.run_worker(partial(self._pipe_worker, pipe.PipeOptions(cmd), b"", env, None), thread=True,
+                            group="pipe", exit_on_error=False)
+        except OSError as e:
+            self.notify(f"!: {e}", severity="error", markup=False)
+        else:
+            self.refresh()
+            self.set_message(f"{cmd}: exit {rc}")
+
+    def read_command(self, cmd: str):
+        """Write a shell command's output (tab separated) into the sheet at the cursor (vi's :r! cmd)."""
+        if self.editing is not None and not self.commit_edit(move=None):
+            return
+        if self.book is None:
+            return
+        cmd = cmd.strip()
+        if not cmd:
+            self.notify("r!: no command given", severity="error", markup=False)
+            return
+        g = self.grid
+        self.set_message(f"Running {cmd}…")
+        target = (self.book, g.sheet, Rect(*g.active, *g.active))
+        self.run_worker(partial(self._pipe_worker, pipe.PipeOptions(cmd, replace=True), b"", self._shell_env(),
+                                target, True), thread=True, group="pipe", exit_on_error=False)
+
+    def _shell_env(self) -> dict[str, str]:
+        book, g = self.book, self.grid
+        if book is None:
+            return dict(os.environ)
+        sel = g.selection
+        rect = book.clip(g.sheet, sel) if pipe.has_selection(g.sheet, sel) else None
+        return pipe.environment(book, g.sheet, rect, "")
+
+    def _pipe_done(self, opts, result, target, reading=False):
         rc, out, err = result
         cmd = opts.command
         if rc != 0:
@@ -1918,7 +1964,10 @@ class TermSEApp(App):
                         markup=False)
             return
         rows = pipe.parse_output(out, csv_mode=opts.fmt == "csv")
-        label = f"Pipe through {cmd}"
+        if reading and not rows:
+            self.set_message(f"{cmd} printed nothing")
+            return
+        label = f"Read from {cmd}" if reading else f"Pipe through {cmd}"
         with book.transaction(label, (sheet.name, rect)):
             if rect.rows * rect.cols > 1:
                 book.clear(sheet, rect)
@@ -1928,8 +1977,11 @@ class TermSEApp(App):
         if self.vi is not None:
             self.vi.visual = None
         self._select(dest)
-        self.set_message(f"Replaced {rect.a1()} with the output of {cmd}" if rows
-                         else f"{cmd} printed nothing; cleared {rect.a1()}")
+        if reading:
+            self.set_message(f"Read {dest.a1()} from {cmd}")
+        else:
+            self.set_message(f"Replaced {rect.a1()} with the output of {cmd}" if rows
+                             else f"{cmd} printed nothing; cleared {rect.a1()}")
         self.after_change()
 
     # ------------------------------------------------------------------ files

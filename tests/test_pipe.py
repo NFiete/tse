@@ -164,3 +164,40 @@ async def test_app_pipe_replace_and_undo(tmp_path):
         _select(app, "B2:B3")
         await _pipe(app, pilot, "-rc sort -rn")
         assert [get("B2"), get("B3")] == [10, 2]
+
+
+@pytest.mark.asyncio
+async def test_vi_shell_and_read(tmp_path):
+    path = str(tmp_path / "b.xlsx")
+    xlsx.save(_book(), path)
+    out = tmp_path / "out.txt"
+    app = TermSEApp(path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _ready(app, pilot)
+        app.set_vi(True)
+        s = app.grid.sheet
+        get = lambda a1: app.book.get_value(s, *parse_addr(a1))  # noqa: E731
+
+        async def ex(text):
+            app.vi.ex(text)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.05)
+
+        # :!cmd runs the command (captured in tests, as there's no terminal) and changes nothing
+        await ex(f'!echo "$TSE_SHEET" > {shlex.quote(str(out))}; echo ok')
+        assert out.read_text() == s.name + "\n"
+        assert "exit 0: ok" in app.message
+        assert not app.book.modified
+        # :r! cmd writes the output at the cursor as one undo step
+        _select(app, "C2")
+        await ex(r":r! printf 'x\t1\ny\t2\n'")
+        assert [get("C2"), get("D2"), get("C3"), get("D3")] == ["x", 1, "y", 2]
+        assert app.grid.selection == Rect(2, 3, 3, 4)
+        await pilot.press("u")
+        assert get("C2") is None and get("D3") is None
+        # :r !cmd spelling; a failing command changes nothing
+        _select(app, "A1")
+        await ex("r !echo hi; exit 2")
+        assert get("A1") == "name" and "exit 2" in app.message
+        await ex("read !echo hi")
+        assert get("A1") == "hi"

@@ -351,6 +351,7 @@ VI_HELP_TEXT = """\
   :B12  :Sheet2!A1  :Rate       go to a cell, range or name;  :sort  :sort! sort the selection
   :pipe cmd  (or !)             pipe the selection, or the file path, to a shell command;
                                 -x the workbook, -c CSV, -r put the output back, -b background
+  :!cmd  :r! cmd               run a shell command / write its output at the cursor
   Ctrl+… shortcuts not listed here keep their Excel meaning (Ctrl+Z, Ctrl+S, Ctrl+C, Ctrl+G…)
 
 """

@@ -12,6 +12,7 @@ mapped prefix runs and the rest are replayed with their normal meaning.
 from __future__ import annotations
 
 import os
+import re
 from contextlib import contextmanager
 
 from textual import events
@@ -592,6 +593,15 @@ class ViKeys:
         app = self.app
         book = app.book
         text = text.strip().lstrip(":").strip()
+        if text.startswith("!"):  # :!cmd runs a shell command
+            self.exit_visual(collapse=False)
+            app.shell(text[1:])
+            return
+        m = re.match(r"(?:r|re|rea|read)\s*!(.*)", text, re.S)
+        if m:  # :r! cmd / :r !cmd reads its output into the sheet at the cursor
+            self.exit_visual(collapse=False)
+            app.read_command(m.group(1))
+            return
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
         bang = cmd.endswith("!")

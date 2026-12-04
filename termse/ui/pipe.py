@@ -118,9 +118,10 @@ def run_captured(cmd: str, data: bytes, env: dict) -> tuple[int, str, str]:
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
 
 
-def run_in_terminal(cmd: str, data: bytes, env: dict, wait: bool = True) -> int:
-    """Run cmd in the terminal (the app must be suspended) with data on stdin."""
-    proc = subprocess.Popen(cmd, shell=True, stdin=subprocess.PIPE, env=env)
+def run_in_terminal(cmd: str, data: bytes | None, env: dict, wait: bool = True) -> int:
+    """Run cmd in the terminal (the app must be suspended) with data on stdin; data None leaves
+    stdin on the terminal."""
+    proc = subprocess.Popen(cmd, shell=True, stdin=None if data is None else subprocess.PIPE, env=env)
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for the command, not tse
     try:
         proc.communicate(data)
