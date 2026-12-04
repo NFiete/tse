@@ -234,6 +234,8 @@ class ViKeys:
             self.search_again(1 if tok == "n" else -1)
         elif tok == ":":
             self.command_prompt()
+        elif tok == "!":
+            self.command_prompt("pipe ")
         else:
             return False
         return True
@@ -580,10 +582,10 @@ class ViKeys:
         found = app.find_next(text, case=False, whole=False, formulas=True, direction=direction)
         app.set_message(found or f"Not found: {text}")
 
-    def command_prompt(self):
+    def command_prompt(self, value: str = ""):
         from .dialogs import CommandLine
 
-        self.app.push_screen(CommandLine(":"), lambda text: self.ex(text) if text else None)
+        self.app.push_screen(CommandLine(":", value), lambda text: self.ex(text) if text else None)
 
     def ex(self, text: str):
         """Run a : command."""
@@ -661,6 +663,12 @@ class ViKeys:
             app.action_undo_tree()
         elif cmd == "sort":
             app.sort_selection(descending=bang)
+        elif cmd in ("pi", "pipe"):
+            if arg:
+                self.exit_visual(collapse=False)
+                app.pipe(arg)
+            else:
+                self.command_prompt("pipe ")
         elif cmd in ("noh", "nohlsearch"):
             app.set_message("")
         else:

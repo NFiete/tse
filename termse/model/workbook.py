@@ -1407,11 +1407,14 @@ class Workbook:
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if lines and lines[-1] == "":
             lines.pop()
-        rows = [ln.split("\t") for ln in lines]
+        return self.paste_rows(sheet, r0, c0, [ln.split("\t") for ln in lines])
+
+    def paste_rows(self, sheet: Sheet, r0: int, c0: int, rows: list[list[str]], label: str = "Paste") -> Rect:
+        """Enter rows of text (parsed like typed input) with the top left at (r0, c0)."""
         h = len(rows)
         w = max((len(r) for r in rows), default=1)
-        dest = Rect(r0, c0, r0 + max(h, 1) - 1, c0 + w - 1)
-        with self.transaction("Paste", (sheet.name, dest)):
+        dest = Rect(r0, c0, r0 + max(h, 1) - 1, c0 + max(w, 1) - 1)
+        with self.transaction(label, (sheet.name, dest)):
             for i, row in enumerate(rows):
                 for j, val in enumerate(row):
                     self._apply_parsed(sheet, r0 + i, c0 + j, parse_input(val, self.epoch1904))

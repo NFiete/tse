@@ -261,6 +261,45 @@ def save(book: Workbook, path: str, active_sheet=None, cursor=None):
         return
     if ext not in EXCEL_EXTS:
         raise FileFormatError(f"Can't save as {ext or '(no extension)'}; use .xlsx, .xlsm or .csv")
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".termse-", suffix=ext, dir=directory)
+    os.close(fd)
+    try:
+        _write(book, tmp, ext, active_sheet, cursor)
+        if os.path.exists(path):
+            try:
+                os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            except OSError:
+                pass
+        else:
+            os.chmod(tmp, 0o666 & ~_umask())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    book.path = path
+    book.modified = False
+    book.undo.mark_saved()
+
+
+def to_bytes(book: Workbook, active_sheet=None, cursor=None) -> bytes:
+    """The workbook as an Excel file's bytes, without saving it: book.path and the modified flag are
+    untouched. Uses the book's own format (.xlsm keeps its macros), else .xlsx."""
+    ext = os.path.splitext(book.path or "")[1].lower()
+    if ext not in EXCEL_EXTS:
+        ext = ".xlsx"
+    fd, tmp = tempfile.mkstemp(prefix="termse-", suffix=ext)
+    os.close(fd)
+    try:
+        _write(book, tmp, ext, active_sheet, cursor)
+        with open(tmp, "rb") as fh:
+            return fh.read()
+    finally:
+        os.unlink(tmp)
+
+
+def _write(book: Workbook, dest: str, ext: str, active_sheet=None, cursor=None):
+    """Write the workbook to dest as an Excel file of type ext."""
     wb = book.wb
     if ext in (".xlsx", ".xltx") and getattr(wb, "vba_archive", None) is not None:
         wb.vba_archive = None  # macros can't live in an .xlsx
@@ -289,30 +328,12 @@ def save(book: Workbook, path: str, active_sheet=None, cursor=None):
             if sel:
                 sel[0].activeCell = a
                 sel[0].sqref = a
-    directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".termse-", suffix=ext, dir=directory)
-    os.close(fd)
+    restore, dynamic = _materialize_arrays(book)
     try:
-        restore, dynamic = _materialize_arrays(book)
-        try:
-            wb.save(tmp)
-        finally:
-            _restore_cells(restore)
-        _inject_cached_values(tmp, book, dynamic)
-        if os.path.exists(path):
-            try:
-                os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-            except OSError:
-                pass
-        else:
-            os.chmod(tmp, 0o666 & ~_umask())
-        os.replace(tmp, path)
+        wb.save(dest)
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    book.path = path
-    book.modified = False
-    book.undo.mark_saved()
+        _restore_cells(restore)
+    _inject_cached_values(dest, book, dynamic)
 
 
 def _umask() -> int:

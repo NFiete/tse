@@ -128,17 +128,20 @@ class CommandLine(ModalScreen):
     """
     BINDINGS = [Binding("escape", "cancel", show=False)]
 
-    def __init__(self, prompt: str = ":"):
+    def __init__(self, prompt: str = ":", value: str = ""):
         super().__init__()
         self._prompt = prompt
+        self._value = value
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="cmdrow"):
             yield Static(self._prompt, id="prompt")
-            yield _CommandInput(id="cmd")
+            yield _CommandInput(value=self._value, id="cmd")
 
     def on_mount(self):
-        self.query_one("#cmd", Input).focus()
+        inp = self.query_one("#cmd", Input)
+        inp.focus()
+        inp.cursor_position = len(inp.value)
 
     @on(Input.Submitted)
     def submit(self, event: Input.Submitted):
@@ -307,6 +310,8 @@ HELP_TEXT = """\
   Ctrl+S / F12                  save / save as  (.xlsx, .xlsm, .csv)
   Ctrl+O / Ctrl+N               open / new
   Ctrl+Q                        quit
+  Ctrl+P "Pipe to command"      send the selection (or the file path) to a shell command:
+                                -x the workbook, -c CSV, -r put the output back, -b background
 
 [b]Everything else[/b]
   Ctrl+P opens the command palette: number formats, alignment, colors, column widths,
@@ -344,6 +349,8 @@ VI_HELP_TEXT = """\
   ma  'a                        set mark a / jump to it
   :w \\[file]  :q  :wq  :x  :q!   save, quit (ZZ = :x, ZQ = :q!);  :e file, :sav file
   :B12  :Sheet2!A1  :Rate       go to a cell, range or name;  :sort  :sort! sort the selection
+  :pipe cmd  (or !)             pipe the selection, or the file path, to a shell command;
+                                -x the workbook, -c CSV, -r put the output back, -b background
   Ctrl+… shortcuts not listed here keep their Excel meaning (Ctrl+Z, Ctrl+S, Ctrl+C, Ctrl+G…)
 
 """

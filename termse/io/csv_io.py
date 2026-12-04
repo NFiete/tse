@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 
 import openpyxl
@@ -9,6 +10,7 @@ import openpyxl
 from ..format.numfmt import format_value
 from ..formula.parser import FormulaSyntaxError
 from ..model.inputparse import parse_input
+from ..model.refs import Rect
 from ..model.workbook import Workbook
 
 
@@ -46,18 +48,32 @@ def load_csv(path: str) -> Workbook:
     return book
 
 
+def displayed_rows(book: Workbook, sheet, rect) -> list[list[str]]:
+    """The displayed (formatted) values of a range, row by row."""
+    out = []
+    for r in range(rect.r1, rect.r2 + 1):
+        row = []
+        for c in range(rect.c1, rect.c2 + 1):
+            v = book.get_value(sheet, r, c)
+            row.append("" if v is None else format_value(v, sheet.number_format(r, c), book.epoch1904)[0].strip())
+        out.append(row)
+    return out
+
+
+def csv_text(book: Workbook, sheet, rect) -> str:
+    """A range's displayed values as CSV text."""
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(displayed_rows(book, sheet, book.clip(sheet, rect)))
+    return buf.getvalue()
+
+
 def save_csv(book: Workbook, sheet, path: str):
     """Write the sheet's displayed values (as Excel does for CSV)."""
     delim = "\t" if path.lower().endswith(".tsv") else ","
     tmp = path + ".~tmp"
     with open(tmp, "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, delimiter=delim)
-        for r in range(1, sheet.max_row + 1):
-            row = []
-            for c in range(1, sheet.max_col + 1):
-                v = book.get_value(sheet, r, c)
-                row.append("" if v is None else format_value(v, sheet.number_format(r, c), book.epoch1904)[0].strip())
-            w.writerow(row)
+        w.writerows(displayed_rows(book, sheet, Rect(1, 1, sheet.max_row, sheet.max_col)))
     os.replace(tmp, path)
     book.modified = False
     book.undo.mark_saved()

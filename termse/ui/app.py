@@ -5,10 +5,11 @@ import inspect
 import os
 import re
 from dataclasses import dataclass
+from functools import partial
 
 from rich.cells import cell_len
 from textual import events, on, work
-from textual.app import App, ComposeResult, SystemCommand
+from textual.app import App, ComposeResult, SuspendNotSupported, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.command import CommandPalette
@@ -25,7 +26,7 @@ from ..model.refs import MAX_COL, MAX_ROW, Rect, addr, col_letter, quote_sheet
 from .dialogs import (
     ChoiceDialog, FindDialog, HelpScreen, InputDialog, NameEditDialog, NameManagerDialog, TableDialog,
 )
-from . import keymap
+from . import keymap, pipe
 from .grid import Grid
 from .theme import DARK, LIGHT
 from .vi import ViKeys
@@ -1838,6 +1839,99 @@ class TermSEApp(App):
         self.after_change()
         return count
 
+    # ------------------------------------------------------------------ pipe to a command
+
+    def pipe_dialog(self, value: str = ""):
+        if not self._need_grid():
+            return
+        self.push_screen(InputDialog("Pipe to command", "Shell command (its stdin gets the selection, or the "
+                                     "file path if nothing is selected):", value,
+                                     placeholder="e.g. less,  -x xlsx2csv - | less,  -r sort -n",
+                                     help_text=pipe.USAGE),
+                         lambda v: self.pipe(v) if v and v.strip() else None)
+
+    def pipe(self, text: str):
+        """Send the selection (or the workbook) to a shell command; see termse/ui/pipe.py."""
+        if self.editing is not None and not self.commit_edit(move=None):
+            return
+        if self.book is None:
+            return
+        try:
+            opts = pipe.parse(text)
+        except ValueError as e:
+            self.notify(str(e), severity="error", markup=False)
+            return
+        book, g = self.book, self.grid
+        sheet, sel = g.sheet, g.selection
+        rect = book.clip(sheet, sel) if pipe.has_selection(sheet, sel) else None
+        try:
+            data, fmt = pipe.payload(book, sheet, rect, opts, cursor=g.active)
+        except ValueError as e:
+            self.notify(str(e), severity="error", markup=False)
+            return
+        except Exception as e:  # noqa: BLE001 - e.g. writing the xlsx failed
+            self.notify(f"pipe: couldn't prepare the data: {e}", severity="error", markup=False)
+            return
+        env = pipe.environment(book, sheet, rect, fmt)
+        note = " (unsaved changes aren't in the file)" if fmt == "path" and book.modified else ""
+        if not (opts.background or opts.replace):
+            try:
+                with self.suspend():
+                    rc = pipe.run_in_terminal(opts.command, data, env, wait=not opts.silent)
+            except SuspendNotSupported:
+                pass  # no terminal to hand over (e.g. tests): run it in the background instead
+            except OSError as e:
+                self.notify(f"pipe: {e}", severity="error", markup=False)
+                return
+            else:
+                self.refresh()
+                self.set_message(f"{opts.command}: exit {rc}{note}")
+                return
+        self.set_message(f"Running {opts.command}…{note}")
+        target = (book, sheet, rect if rect is not None else Rect(*g.active, *g.active))
+        self.run_worker(partial(self._pipe_worker, opts, data, env, target), thread=True, group="pipe",
+                        exit_on_error=False)
+
+    def _pipe_worker(self, opts, data, env, target):
+        try:
+            result = pipe.run_captured(opts.command, data, env)
+        except OSError as e:
+            result = (-1, "", str(e))
+        self.call_from_thread(self._pipe_done, opts, result, target)
+
+    def _pipe_done(self, opts, result, target):
+        rc, out, err = result
+        cmd = opts.command
+        if rc != 0:
+            msg = f"{cmd}: exit {rc}"
+            if err.strip():
+                msg += "\n" + "\n".join(err.strip().splitlines()[-8:])
+            self.notify(msg, severity="error", timeout=10, markup=False)
+            self.set_message(f"{cmd}: exit {rc}" + ("; nothing changed" if opts.replace else ""))
+            return
+        if not opts.replace:
+            self.set_message(f"{cmd}: {pipe.summary(rc, out, err)}")
+            return
+        book, sheet, rect = target
+        if self.book is not book or sheet not in book.sheets:
+            self.notify(f"{cmd}: the workbook changed while it ran; output not written", severity="warning",
+                        markup=False)
+            return
+        rows = pipe.parse_output(out, csv_mode=opts.fmt == "csv")
+        label = f"Pipe through {cmd}"
+        with book.transaction(label, (sheet.name, rect)):
+            if rect.rows * rect.cols > 1:
+                book.clear(sheet, rect)
+            dest = book.paste_rows(sheet, rect.r1, rect.c1, rows, label) if rows else rect
+        if self.grid.sheet is not sheet:
+            self.grid.show_sheet(sheet)
+        if self.vi is not None:
+            self.vi.visual = None
+        self._select(dest)
+        self.set_message(f"Replaced {rect.a1()} with the output of {cmd}" if rows
+                         else f"{cmd} printed nothing; cleared {rect.a1()}")
+        self.after_change()
+
     # ------------------------------------------------------------------ files
 
     def action_save(self):
@@ -2163,6 +2257,8 @@ class TermSEApp(App):
         yield C("Go to…", "Jump to a cell, range or name (Ctrl+G)", self.action_goto)
         yield C("Find…", "Find text (Ctrl+F)", self.action_find)
         yield C("Replace…", "Find and replace (Ctrl+H)", self.action_replace)
+        yield C("Pipe to command…", "Send the selection, or the workbook's file path, to a shell command "
+                "(:pipe; -x sends the workbook, -r puts the output back)", self.pipe_dialog)
         yield C("Toggle light or dark grid", "Switch between a dark grid and a white paper-like grid",
                 self.action_toggle_paper)
         if self.vi is None:
