@@ -433,3 +433,51 @@ async def test_fit_name_and_expand_table_commands():
         app.table_command("expand")
         assert tables.find_table(b, "Table1").g.rect == Rect(1, 3, 4, 4)
         assert app.message == "Expanded Table1 by 2 rows to C1:D4"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_keys_move_in_menus(tmp_path):
+    from textual.command import CommandList, CommandPalette
+    from textual.widgets import DataTable
+    from termse.model import names
+    from termse.ui.dialogs import NameManagerDialog
+
+    app = TermSEApp(_many_sheets_file(tmp_path))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _ready(app, pilot)
+        app.goto_sheet()
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, CommandPalette)
+        await type_text(pilot, "Sheet")
+        await pilot.pause(0.3)
+        cl = app.screen.query_one(CommandList)
+        await pilot.press("down")
+        start = cl.highlighted
+        await pilot.press("ctrl+j", "ctrl+n")
+        assert cl.highlighted == start + 2
+        await pilot.press("ctrl+k")
+        assert cl.highlighted == start + 1
+        await pilot.press("ctrl+p")  # moves up rather than opening another palette
+        assert cl.highlighted == start
+        assert isinstance(app.screen, CommandPalette)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        b, s = app.book, app.grid.sheet
+        for n in ("Aa", "Bb", "Cc"):
+            names.set_name(b, n, "$A$1", None, s)
+        await pilot.press("ctrl+f3")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, NameManagerDialog)
+        table = app.screen.query_one(DataTable)
+        await pilot.press("ctrl+n", "ctrl+j")
+        assert table.cursor_row == 2
+        await pilot.press("ctrl+p", "ctrl+k")
+        assert table.cursor_row == 0
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+        # Outside menus the keys keep their meaning: ctrl+p opens the palette.
+        await pilot.press("ctrl+p")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, CommandPalette)

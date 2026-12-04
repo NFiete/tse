@@ -11,7 +11,8 @@ from textual import events, on, work
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal
-from textual.widgets import Footer, Input, Static
+from textual.command import CommandPalette
+from textual.widgets import DataTable, Footer, Input, ListView, OptionList, Static
 
 from ..format.numfmt import format_value
 from ..formula.errors import ExcelError
@@ -121,6 +122,10 @@ class TermSEApp(App):
         Binding("alt+shift+down", "outline(False)", show=False),
         Binding("escape", "escape", show=False),
         Binding("ctrl+q", "quit_app", "Quit", priority=True),
+        # Emacs/vi-style movement in the command palette and list menus; check_action turns these
+        # off elsewhere so the keys keep their usual meaning (ctrl+p still opens the palette).
+        Binding("ctrl+j,ctrl+n", "menu_move(1)", show=False, priority=True),
+        Binding("ctrl+k,ctrl+p", "menu_move(-1)", show=False, priority=True),
     ]
 
     def __init__(self, path: str | None = None, sheet: str | None = None, vi: bool | None = None):
@@ -2022,11 +2027,27 @@ class TermSEApp(App):
                          else "Excel keys on")
 
     def check_action(self, action: str, parameters) -> bool | None:
+        if action == "menu_move":
+            return self._menu() is not None
         if action in ("vi_search", "vi_command"):
             return self.vi is not None
         if action == "find" and self.vi is not None:
             return False  # Ctrl+F pages down in vi mode; the footer shows / instead
         return True
+
+    def _menu(self):
+        """The open command palette, or the focused list widget, that ctrl+j/k/n/p should move in."""
+        if CommandPalette.is_open(self):
+            return self.screen
+        w = self.focused
+        return w if isinstance(w, (OptionList, DataTable, ListView)) else None
+
+    async def action_menu_move(self, d: int):
+        m = self._menu()
+        if isinstance(m, CommandPalette):  # what its own down/up bindings run
+            await self.run_action("cursor_down" if d > 0 else "command_list('cursor_up')", m)
+        elif m is not None:
+            m.action_cursor_down() if d > 0 else m.action_cursor_up()
 
     def action_vi_search(self):
         if self.vi is not None and self._need_grid():

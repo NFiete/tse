@@ -311,6 +311,7 @@ HELP_TEXT = """\
 [b]Everything else[/b]
   Ctrl+P opens the command palette: number formats, alignment, colors, column widths,
   hide/unhide, grouping, freeze panes, sorting, sheet management, light/dark grid and more.
+  In it and other lists, Ctrl+J / Ctrl+N move down and Ctrl+K / Ctrl+P move up.
   Map your own keys to any of its commands with "keymap" in ~/.config/tse/settings.json
   (see docs/keyboard.md), e.g. "normal": {"<space>ff": "Go to sheet"}.
 """
