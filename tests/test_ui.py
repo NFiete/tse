@@ -398,6 +398,65 @@ async def test_save_as_csv_asks_and_failed_save_keeps_path(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_name_manager_search():
+    from textual.widgets import DataTable, Input
+
+    from termse.model import names
+    from termse.ui.dialogs import NameEditDialog, NameManagerDialog
+
+    app = TermSEApp()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await _ready(app, pilot)
+        b, s = app.book, app.grid.sheet
+        for n, ref in [("TaxRate", "$A$1"), ("Sales", "$B$1:$B$9"), ("Costs", "$C$1:$C$9"), ("SalesTax", "$D$1")]:
+            names.set_name(b, n, ref, None, s)
+        await pilot.press("ctrl+f3")
+        await pilot.pause(0.1)
+        dlg = app.screen
+        assert isinstance(dlg, NameManagerDialog)
+        table = dlg.query_one("#table", DataTable)
+        shown = lambda: [info.name for info, _ in dlg._items]  # noqa: E731
+        assert len(shown()) == 4
+        await pilot.press("slash")
+        await type_text(pilot, "tax")  # letters go to the search box, not the n/e/d/g/f keys
+        await pilot.pause(0.05)
+        assert sorted(shown()) == ["SalesTax", "TaxRate"]
+        assert "2 of 4" in str(dlg.query_one("#msg").render())
+        await pilot.press("down")  # moves through the matches from the search box
+        assert dlg._current().name == shown()[1]
+        await pilot.press("enter")  # back to the list, filter kept
+        await pilot.pause(0.05)
+        assert table.has_focus and len(shown()) == 2
+        await pilot.press("e")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, NameEditDialog)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+        await pilot.press("slash")
+        await pilot.press("ctrl+a", "ctrl+k")
+        await type_text(pilot, "$c$")  # matches the reference too
+        await pilot.pause(0.05)
+        assert shown() == ["Costs"]
+        await pilot.press("escape")  # clears the search, dialog stays
+        await pilot.pause(0.05)
+        assert app.screen is dlg and table.has_focus and len(shown()) == 4
+        # a new name the filter would hide clears the filter so it can be seen
+        await pilot.press("slash")
+        await type_text(pilot, "tax")
+        await pilot.press("enter", "n")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, NameEditDialog)
+        await type_text(pilot, "Zed")
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert app.screen is dlg and len(shown()) == 5 and dlg._current().name == "Zed"
+        assert dlg.query_one("#search", Input).value == ""
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+        assert not isinstance(app.screen, NameManagerDialog)
+
+
+@pytest.mark.asyncio
 async def test_fit_name_and_expand_table_commands():
     from termse.model import names, tables
     from termse.model.refs import Rect

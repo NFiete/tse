@@ -297,7 +297,7 @@ HELP_TEXT = """\
   Ctrl+F / Ctrl+H               find / replace
   F9                            recalculate everything
   Ctrl+F3                       name manager: create, edit, delete named ranges, fit one
-                                to its data (f; also "Fit named range to data" in Ctrl+P)
+                                to its data (f; also "Fit named range to data" in Ctrl+P); / searches
   Ctrl+T                        make the selection a table, or edit the table at the cursor
                                 (name, range, totals row, convert to range); formulas can use
                                 Table1\\[Column], Table1\\[#Totals] and \\[@Column] inside the table;
@@ -516,11 +516,13 @@ class TableDialog(ModalScreen):
 
 
 class NameManagerDialog(ModalScreen):
-    """List defined names with New / Edit / Delete / Go to."""
+    """List defined names with New / Edit / Delete / Go to; "/" filters the list."""
 
     DEFAULT_CSS = DIALOG_CSS + """
     NameManagerDialog #dialog { width: 90%; height: 80%; }
     NameManagerDialog DataTable { height: 1fr; }
+    NameManagerDialog #search { width: 1fr; display: none; margin-bottom: 1; }
+    NameManagerDialog #search.shown { display: block; }
     """
     BINDINGS = [
         Binding("escape", "close", "Close", show=False),
@@ -529,6 +531,7 @@ class NameManagerDialog(ModalScreen):
         Binding("delete,d", "delete", "Delete", show=False),
         Binding("g", "goto", "Go to", show=False),
         Binding("f", "fit", "Fit to data", show=False),
+        Binding("slash", "search", "Search", show=False),
     ]
 
     def __init__(self, app_ref):
@@ -541,6 +544,8 @@ class NameManagerDialog(ModalScreen):
 
         with Vertical(id="dialog"):
             yield Label("Name Manager", classes="title")
+            yield Input(placeholder="Search names and references (Enter: back to the list, Esc: clear)",
+                        id="search")
             yield DataTable(cursor_type="row", zebra_stripes=True, id="table")
             yield Static("", classes="msg", id="msg")
             with Horizontal(classes="buttons"):
@@ -559,22 +564,84 @@ class NameManagerDialog(ModalScreen):
         self.reload()
         table.focus()
 
+    def _query(self) -> str:
+        return self.query_one("#search", Input).value.strip().lower()
+
     def reload(self, select: str | None = None):
         from textual.widgets import DataTable
 
         table = self.query_one("#table", DataTable)
+        everything = self._app.name_list()
+        q = self._query()
+
+        def matches(info):
+            return not q or q in info.name.lower() or q in info.refers_to.lower() or q in info.scope_label.lower()
+
+        if q and select is not None and any(info.name.lower() == select.lower() and not matches(info)
+                                            for info, _ in everything):
+            # a name just created/renamed that the filter would hide: drop the filter
+            search = self.query_one("#search", Input)
+            with search.prevent(Input.Changed):
+                search.value = ""
+            search.remove_class("shown")
+            q = ""
+        if select is None:  # keep the cursor on the same name if it's still listed
+            current = self._current()
+            select = current.name if current is not None else None
         table.clear()
-        self._items = self._app.name_list()
+        self._items = [(info, value) for info, value in everything if matches(info)]
         for i, (info, value) in enumerate(self._items):
             table.add_row(info.name, info.refers_to, value, info.scope_label, key=str(i))
         msg = self.query_one("#msg", Static)
-        msg.update("No names yet. Press n to define one for the current selection."
-                   if not self._items else f"{len(self._items)} name{'s' if len(self._items) != 1 else ''}")
+        total = len(everything)
+        if not total:
+            msg.update("No names yet. Press n to define one for the current selection.")
+        elif q:
+            msg.update(f"{len(self._items)} of {total} name{'s' if total != 1 else ''} match")
+        else:
+            msg.update(f"{total} name{'s' if total != 1 else ''}")
         if select is not None:
             for i, (info, _) in enumerate(self._items):
                 if info.name.lower() == select.lower():
                     table.move_cursor(row=i)
                     break
+
+    def action_search(self):
+        search = self.query_one("#search", Input)
+        search.add_class("shown")
+        search.focus()
+        search.cursor_position = len(search.value)
+
+    @on(Input.Changed, "#search")
+    def _search_changed(self):
+        self.reload(select=None)
+
+    @on(Input.Submitted, "#search")
+    def _search_done(self):
+        from textual.widgets import DataTable
+
+        search = self.query_one("#search", Input)
+        if not search.value:
+            search.remove_class("shown")
+        self.query_one("#table", DataTable).focus()
+
+    def _clear_search(self):
+        from textual.widgets import DataTable
+
+        search = self.query_one("#search", Input)
+        search.remove_class("shown")
+        self.query_one("#table", DataTable).focus()
+        if search.value:
+            search.value = ""  # Input.Changed reloads the list
+
+    def on_key(self, event: events.Key):
+        # Up/Down in the search box move through the matches.
+        from textual.widgets import DataTable
+
+        if self.focused is self.query_one("#search", Input) and event.key in ("up", "down"):
+            event.stop()
+            table = self.query_one("#table", DataTable)
+            table.action_cursor_up() if event.key == "up" else table.action_cursor_down()
 
     def _current(self):
         from textual.widgets import DataTable
@@ -626,4 +693,7 @@ class NameManagerDialog(ModalScreen):
 
     @on(Button.Pressed, "#close")
     def action_close(self):
+        if self.focused is self.query_one("#search", Input):
+            self._clear_search()
+            return
         self.dismiss(None)
