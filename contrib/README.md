@@ -2,23 +2,63 @@
 
 Extra scripts that work with tse but aren't part of it. They're meant to be run with `:pipe`.
 
-## table2img
+## table2img, table2html, table2md
 
-Turns a table into a presentable image and copies it to the clipboard. By default the image is an
-SVG with the text drawn as vector outlines, so it can be resized without blurring and looks the same
-where the font isn't installed. Use `--png` for apps that won't paste SVG. It reads TSV or CSV from
-stdin, which is what `:pipe` sends for a selected range:
+Turn a selected range into something to paste elsewhere: an image, an HTML table or a Markdown
+table. They read TSV or CSV from stdin, which is what `:pipe` sends for a selected range, and copy
+the result to the clipboard:
 
 ```
 :pipe -s contrib/table2img                # select the range first; -s skips the "press Enter"
-:pipe -s contrib/table2img --png --dark   # a 3× PNG, dark theme
+:pipe -s contrib/table2html
+:pipe -s contrib/table2md
 ```
 
-It also works outside tse: `table2img data.csv -o table.pdf -n`.
+All three understand the same [marker column](#marker-column) and the same `--title`, `--subtitle`
+and `--note` options. They also work outside tse (`table2md data.csv -n -o -`). `-o FILE` writes a
+file as well, `-o -` prints to stdout, and `-n` skips the clipboard. They need `wl-clipboard`
+(Wayland) or `xclip` (X11) for copying, and `_tablemarkup.py` next to them; a symlink to them
+works, a copy doesn't.
 
-Needs `python-cairo`, `python-gobject` and `pango`, plus `wl-clipboard` (Wayland) or `xclip` (X11).
+### table2img
 
-### Marking up the table
+An image of the table. By default it's an SVG with the text drawn as vector outlines, so it can be
+resized without blurring and looks the same where the font isn't installed. Use `--png` for apps
+that won't paste SVG:
+
+```
+:pipe -s contrib/table2img --png --dark   # a 3× PNG, dark theme
+table2img data.csv -o table.pdf -n
+```
+
+Needs `python-cairo`, `python-gobject` and `pango`. See `table2img --help` for the rest (`--zebra`,
+`--transparent`, `--font`, `--size`, …).
+
+### table2html
+
+An HTML table, copied as HTML so that pasting into an email, Word, LibreOffice or Google Docs gives
+a real, editable table in table2img's style. The styling is inline, since email programs drop style
+sheets; `--bare` uses class names instead (`title`, `group`, `section`, `total`, `bold`, `num`,
+`note`) for a web page with its own CSS. `-o table.html` writes a whole page. `--zebra` bands the
+rows; `--font` and `--size` set the CSS font, which otherwise comes from the document it's pasted
+into.
+
+### table2md
+
+A GitHub-flavoured Markdown table, padded so it also reads well as plain text (`--compact` doesn't
+pad). Markdown tables have one header row, so group labels are joined onto the headings under them
+(`H1 · Q1`). Total and bold rows are in `**bold**`, section rows become a bold first cell, and
+characters Markdown would act on (`|`, `*`, `<`, …) are escaped.
+
+```
+| Region       |   H1 · Q1 |   H1 · Q2 |   Growth |
+| :----------- | --------: | --------: | -------: |
+| **Americas** |           |           |          |
+| North        |     1,204 |     1,310 |    31.9% |
+| **Total**    | **4,772** | **4,176** | **4.5%** |
+```
+
+### Marker column
 
 Put a column of markers to the left of the table and include it in the selection. Each marker says
 what its row is (leave it empty for an ordinary row):
@@ -48,9 +88,7 @@ note      Source: internal ledger
 ```
 
 The marker column is recognised when every non-empty cell in it is a marker word; use `--markers` or
-`--no-markers` to decide yourself. Numeric columns are right-aligned automatically. See
-`table2img --help` for the rest (`--title`, `--zebra`, `--transparent`, `--font`, `--size`,
-`-o file.svg|png|pdf`, …).
+`--no-markers` to decide yourself. Numeric columns are right-aligned automatically.
 
 ## xldiff
 

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""table2html: turn a piped table (TSV or CSV) into an HTML table and copy it to the clipboard.
+
+    printf 'a\tb\n1\t2\n' | table2html -o -
+    :pipe -s contrib/table2html            (from tse, with a range selected)
+
+The clipboard gets it as HTML (text/html), so pasting into an email, Word, LibreOffice or Google
+Docs gives a real, editable table in the same style as table2img's images: rules above and below,
+bold totals, right-aligned numbers. The styling is written into each element, since email
+programs drop style sheets. --bare leaves the styling out and marks rows and cells with classes
+instead, for a web page with its own CSS. -o writes the HTML to a file: a .html file gets a whole
+page, - prints just the table.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import sys
+
+from _tablemarkup import MARKER_HELP, add_input_args, column_aligns, copy_to_clipboard, group_spans, read_table
+
+# table2img's light theme
+TEXT, MUTED, RULE, HAIR, BAND, SECTION = "#1f2429", "#666e78", "#1f2429", "#d9dee3", "#f6f7fa", "#edf1f5"
+ACCENT = "#215cb3"
+ALIGN = {"l": "left", "c": "center", "r": "right"}
+
+
+def esc(s: str) -> str:
+    return html.escape(s, quote=False)
+
+
+def style(**props) -> str:
+    """A style attribute from keyword properties (font_weight -> font-weight); None values skipped."""
+    css = ";".join(f"{k.replace('_', '-')}:{v}" for k, v in props.items() if v is not None)
+    return f' style="{css}"' if css else ""
+
+
+class Writer:
+    def __init__(self, t, bare: bool, zebra: bool, font: str | None, size: str | None):
+        self.t, self.bare, self.zebra = t, bare, zebra
+        self.font, self.size = font, size
+        self.aligns = column_aligns(t)
+
+    def s(self, **props) -> str:
+        return "" if self.bare else style(**props)
+
+    def cls(self, *names) -> str:
+        names = [n for n in names if n]
+        return f' class="{" ".join(names)}"' if self.bare and names else ""
+
+    def cell_style(self, c: int, **extra) -> str:
+        a = self.aligns[c]
+        num = a == "r"
+        return self.s(padding="5px 12px", text_align=ALIGN[a], vertical_align="top",
+                      white_space="nowrap" if num else None,
+                      font_variant_numeric="tabular-nums" if num else None, **extra)
+
+    def render(self) -> str:
+        t, out = self.t, []
+        w = out.append
+        w(f"<div{self.cls('table2html')}"
+          f"{self.s(font_family=self.font, font_size=self.size, color=TEXT)}>")
+        for s in t.title:
+            w(f"<p{self.cls('title')}{self.s(margin='0 0 2px', font_size='1.4em', font_weight='bold')}>{esc(s)}</p>")
+        for s in t.subtitle:
+            w(f"<p{self.cls('subtitle')}{self.s(margin='0 0 2px', color=MUTED)}>{esc(s)}</p>")
+        gap = "10px" if t.title or t.subtitle else "0"
+        w(f"<table{self.s(border_collapse='collapse', margin_top=gap, border_bottom=f'2px solid {RULE}')}>")
+        if t.groups or t.header:
+            w("<thead>")
+            for row in t.groups:
+                w(self.group_row(row))
+            for k, row in enumerate(t.header):
+                last = k == len(t.header) - 1
+                cells = "".join(
+                    f"<th{self.cls(self.aligns[c] == 'r' and 'num')}"
+                    f"{self.cell_style(c, font_weight='600', border_bottom=f'1px solid {RULE}' if last else None)}"
+                    f">{esc(s)}</th>" for c, s in enumerate(row))
+                w(f"<tr>{cells}</tr>")
+            w("</thead>")
+        w("<tbody>")
+        band = False
+        for i, (kind, r) in enumerate(t.body):
+            nxt = t.body[i + 1][0] if i + 1 < len(t.body) else None
+            if kind == "section":
+                band = False
+                w(f"<tr{self.cls('section')}><td colspan=\"{t.ncols}\""
+                  f"{self.s(padding='6px 12px', font_weight='600', background=SECTION)}>{esc(r[0])}</td></tr>")
+                continue
+            hair = not self.zebra and nxt not in (None, "total", "section")
+            row_props = dict(
+                font_weight="600" if kind in ("bold", "total") else None,
+                border_top=f"1px solid {RULE}" if kind == "total" else None,
+                border_bottom=f"1px solid {HAIR}" if hair else None,
+                background=BAND if self.zebra and band else None)
+            band = not band
+            cells = "".join(f"<td{self.cls(self.aligns[c] == 'r' and 'num')}{self.cell_style(c, **row_props)}>{esc(s)}</td>"
+                            for c, s in enumerate(r))
+            w(f"<tr{self.cls(kind if kind != 'body' else None)}>{cells}</tr>")
+        w("</tbody>")
+        w("</table>")
+        for s in t.notes:
+            w(f"<p{self.cls('note')}{self.s(margin='6px 0 0', font_size='0.85em', color=MUTED)}>{esc(s)}</p>")
+        w("</div>")
+        return "\n".join(out) + "\n"
+
+    def group_row(self, row: list[str]) -> str:
+        cells, c = [], 0
+        for a, b, label in group_spans(row):
+            if a > c:
+                cells.append(f"<th colspan=\"{a - c}\"{self.s(padding='0')}></th>")
+            # the label's rule is drawn inside the cell, so neighbouring groups' rules don't touch
+            inner = (f"<div{self.s(border_bottom=f'1px solid {ACCENT}', padding_bottom='3px')}>{esc(label)}</div>"
+                     if not self.bare else esc(label))
+            cells.append(f"<th colspan=\"{b - a + 1}\"{self.cls('group')}"
+                         f"{self.s(padding='6px 12px 2px', text_align='center', font_weight='600', color=ACCENT)}>{inner}</th>")
+            c = b + 1
+        if c < self.t.ncols:
+            cells.append(f"<th colspan=\"{self.t.ncols - c}\"{self.s(padding='0')}></th>")
+        return f"<tr{self.cls('groups')}>{''.join(cells)}</tr>"
+
+
+def page(fragment: str, title: str) -> str:
+    return (f"<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{esc(title)}</title>\n"
+            "</head>\n<body style=\"margin:2em;font-family:system-ui,sans-serif\">\n"
+            f"{fragment}</body>\n</html>\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="table2html", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Turn a piped TSV/CSV table into an HTML table and copy it to the clipboard.",
+        epilog=MARKER_HELP)
+    add_input_args(ap)
+    ap.add_argument("-o", "--output", metavar="FILE",
+                    help="also write the HTML here (a .html file gets a whole page; - prints the table)")
+    ap.add_argument("-n", "--no-copy", action="store_true", help="don't copy to the clipboard")
+    ap.add_argument("--bare", action="store_true", help="classes instead of inline styles")
+    ap.add_argument("--zebra", action="store_true", help="banded rows instead of rules")
+    ap.add_argument("--font", help="CSS font-family (default: whatever the document uses)")
+    ap.add_argument("--size", help="CSS font-size, such as 11pt (default: the document's)")
+    o = ap.parse_args(argv)
+
+    table = read_table(o, ap, "table2html")
+    fragment = Writer(table, o.bare, o.zebra, o.font, o.size).render()
+    if o.output == "-":
+        sys.stdout.write(fragment)
+    elif o.output:
+        text = page(fragment, " ".join(table.title) or "Table") if o.output.lower().endswith((".html", ".htm")) else fragment
+        with open(o.output, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    if not o.no_copy:
+        try:
+            # the charset declaration stops some programs reading the paste as Latin-1
+            copy_to_clipboard(('<meta charset="utf-8">\n' + fragment).encode(), "text/html")
+        except RuntimeError as e:
+            sys.exit(f"table2html: {e}")
+        nrows = len(table.header) + len(table.body)
+        print(f"table2html: copied a {nrows}×{table.ncols} table to the clipboard as HTML", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""table2md: turn a piped table (TSV or CSV) into a Markdown table and copy it to the clipboard.
+
+    printf 'a\tb\n1\t2\n' | table2md -o -
+    :pipe -s contrib/table2md            (from tse, with a range selected)
+
+The table is GitHub-flavoured Markdown (pipe tables), with the columns padded so it reads well as
+plain text too. Markdown has only one header row, so group labels are joined onto the headings
+under them ("H1 · Q1"); several header rows are joined with spaces. Section rows become a bold
+first cell, total and bold rows have their cells in **bold**, and the title, subtitle and notes are
+paragraphs around the table.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import unicodedata
+
+from _tablemarkup import MARKER_HELP, add_input_args, column_aligns, copy_to_clipboard, group_spans, read_table
+
+
+def width(s: str) -> int:
+    """Columns s takes in a monospaced font (wide East Asian characters take two)."""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 0 if unicodedata.combining(ch) else 1
+               for ch in s)
+
+
+_INLINE = r"[\\|<>*`\[\]]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])"
+_CELL_RE = re.compile(_INLINE)
+_PARA_RE = re.compile(_INLINE + r"|^(?:[#+-]|\d+[.)])(?=\s|$)")  # paragraphs: also headings and lists
+
+
+def escape(s: str, paragraph: bool = False) -> str:
+    """Backslash the characters Markdown would act on: emphasis, code, links, HTML and the table's
+    own pipes (and, for a paragraph, a heading or list marker at the start). "a_b" and "1,234"
+    are left alone."""
+    def esc(m):
+        t = m.group(0)
+        return t[:-1] + "\\" + t[-1] if t[0].isdigit() else "\\" + t
+    return (_PARA_RE if paragraph else _CELL_RE).sub(esc, s)
+
+
+def strong(s: str) -> str:
+    return f"**{s}**" if s else s
+
+
+def headings(t) -> list[str]:
+    """One heading per column: the group labels over it, then its header rows, joined."""
+    groups = [[] for _ in range(t.ncols)]
+    for row in t.groups:
+        for a, b, label in group_spans(row):
+            for c in range(a, b + 1):
+                groups[c].append(label)
+    out = []
+    for c in range(t.ncols):
+        words = " ".join(r[c] for r in t.header if r[c])
+        out.append(" · ".join(groups[c] + ([words] if words else [])))
+    return out
+
+
+def to_markdown(t, compact: bool = False) -> str:
+    aligns = column_aligns(t)
+    head = [escape(h) for h in headings(t)]
+    rows = []
+    for kind, r in t.body:
+        if kind == "section":
+            rows.append([strong(escape(r[0]))] + [""] * (t.ncols - 1))
+        elif kind in ("bold", "total"):
+            rows.append([strong(escape(s)) for s in r])
+        else:
+            rows.append([escape(s) for s in r])
+    if compact:
+        w = [3] * t.ncols
+    else:
+        w = [max([3, width(head[c])] + [width(r[c]) for r in rows]) for c in range(t.ncols)]
+
+    def line(cells):
+        out = []
+        for c, s in enumerate(cells):
+            pad = " " * (w[c] - width(s)) if not compact else ""
+            out.append(pad + s if aligns[c] == "r" else s + pad)
+        return "| " + " | ".join(out) + " |"
+
+    def rule(c):
+        n = w[c]
+        return {"l": ":" + "-" * (n - 1), "r": "-" * (n - 1) + ":", "c": ":" + "-" * (n - 2) + ":"}[aligns[c]]
+
+    lines = []
+    for s in t.title:
+        lines += [f"**{escape(s, True)}**", ""]
+    for s in t.subtitle:
+        lines += [f"*{escape(s, True)}*", ""]
+    lines.append(line(head))
+    lines.append("| " + " | ".join(rule(c) for c in range(t.ncols)) + " |")
+    lines += [line(r) for r in rows]
+    for s in t.notes:
+        lines += ["", escape(s, True)]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="table2md", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Turn a piped TSV/CSV table into a Markdown table and copy it to the clipboard.",
+        epilog=MARKER_HELP)
+    add_input_args(ap)
+    ap.add_argument("-o", "--output", metavar="FILE", help="also write the Markdown here (- for stdout)")
+    ap.add_argument("-n", "--no-copy", action="store_true", help="don't copy to the clipboard")
+    ap.add_argument("--compact", action="store_true", help="don't pad the columns")
+    o = ap.parse_args(argv)
+
+    table = read_table(o, ap, "table2md")
+    text = to_markdown(table, o.compact)
+    if o.output == "-":
+        sys.stdout.write(text)
+    elif o.output:
+        with open(o.output, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    if not o.no_copy:
+        try:
+            copy_to_clipboard(text.encode(), None)
+        except RuntimeError as e:
+            sys.exit(f"table2md: {e}")
+        nrows = len(table.header) + len(table.body)
+        print(f"table2md: copied a {nrows}×{table.ncols} table to the clipboard as Markdown", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
