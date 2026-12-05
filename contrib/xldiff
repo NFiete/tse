@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""xldiff: show what changed between two versions of an Excel workbook, cell by cell.
+
+    :pipe -x contrib/xldiff             unsaved changes: the workbook in tse against the saved file
+    :pipe -x contrib/xldiff --git       the workbook in tse against the last commit
+    :pipe contrib/xldiff                the saved file against the last commit
+    xldiff old.xlsx new.xlsx
+    xldiff book.xlsx                    book.xlsx against its last commit (also --rev REV)
+
+Rows and columns that were inserted or deleted are found by lining the two sheets up, so inserting
+a row shows up as one inserted row rather than as every cell below it changing. Formulas are
+compared after following those moves: a formula that only changed because rows moved (=A5 becoming
+=A6) isn't reported, but a range that now covers different cells is.
+
+What it reports: cells whose value or formula was edited, inserted and deleted rows, columns and
+sheets, renamed sheets, a change in sheet order, and defined names. Formula results that changed
+only because something they depend on changed are counted, and listed with --results. Formatting,
+comments, tables, charts and other parts of the file aren't compared.
+
+Using it from git
+-----------------
+To have `git diff` and `git log -p` use it for workbooks:
+
+    git config diff.xlsx.command "/path/to/contrib/xldiff"
+    echo '*.xlsx diff=xlsx' >> .gitattributes
+
+git passes seven arguments to a diff command; xldiff recognises that form. (`git diff
+--no-ext-diff` turns it off for one command.)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import functools
+import io
+import os
+import re
+import subprocess
+import sys
+import warnings
+import zipfile
+from dataclasses import dataclass, field
+
+try:
+    import openpyxl
+except ImportError:  # pragma: no cover
+    sys.exit("xldiff: needs openpyxl")
+
+try:
+    import termse  # noqa: F401
+except ImportError:  # running from the source tree without tse installed
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+try:
+    from termse.formula import parser as fp
+    from termse.formula.errors import ERROR_CODES, Unsupported
+    from termse.model.refs import col_index, col_letter
+except ImportError as e:  # pragma: no cover
+    sys.exit(f"xldiff: needs tse's formula parser (the termse package) ({e})")
+
+
+class Failure(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------------------------- loading
+
+@dataclass(slots=True)
+class Cell:
+    kind: str  # "formula", "value" or "result" (part of an array formula's or a spill's output)
+    f: str | None  # formula in storage form, for kind == "formula"
+    v: object  # the value; for a formula, the result the file saved (None if it saved none)
+    toks: list | None = None  # the formula's tokens, once needed
+
+
+@dataclass
+class Sheet:
+    name: str
+    cells: dict  # (row, col) -> Cell, 1-based
+    nrows: int = 0
+    ncols: int = 0
+
+
+@dataclass
+class Book:
+    sheets: list
+    names: dict  # "Name" or "Sheet!Name" (sheet-scoped) -> formula text without the "="
+
+
+def load(data: bytes) -> Book:
+    if not data:
+        return Book([], {})
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise Failure("not an Excel workbook (xldiff compares .xlsx/.xlsm files; "
+                      "from tse, send the workbook with :pipe -x)")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            wf = openpyxl.load_workbook(io.BytesIO(data), read_only=True, keep_links=True)
+        except Exception as e:
+            raise Failure(f"can't read the workbook: {e}") from None
+        results = _scan_results(data)
+        if results is None:  # read the saved results with openpyxl instead (slower)
+            wv = openpyxl.load_workbook(io.BytesIO(data), read_only=True, keep_links=True,
+                                        data_only=True)
+            results = {ws.title: {(r, c): v for r, row in enumerate(_rows(ws), 1)
+                                  for c, v in enumerate(row, 1) if v is not None}
+                       for ws in wv.worksheets}
+            wv.close()
+        sheets = [_load_sheet(ws, results.get(ws.title, {})) for ws in wf.worksheets]
+        names = {}
+        for name, d in wf.defined_names.items():
+            names[name] = d.attr_text or ""
+        for ws in wf.worksheets:
+            for name, d in getattr(ws, "defined_names", {}).items():
+                names[f"{ws.title}!{name}"] = d.attr_text or ""
+    wf.close()
+    return Book(sheets, names)
+
+
+def _scan_results(data: bytes) -> dict | None:
+    """The results Excel saved for formula cells, {sheet name: {(row, col): value}}, scanned
+    from the sheet XML the way tse reads them; None if that fails."""
+    from html import unescape
+
+    from termse.io import xlsx
+    from termse.model.refs import col_index
+    try:
+        out = {}
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for name, part in xlsx._sheet_parts(z).items():
+                vals = out[name] = {}
+                for m in xlsx._FORMULA_CELL_RE.finditer(z.read(part)):
+                    attrs, raw = m.group(1), m.group(2).decode("utf-8")
+                    rm = xlsx._ATTR_R_RE.search(attrs)
+                    if rm is None:
+                        continue
+                    tm = xlsx._ATTR_T_RE.search(attrs)
+                    t = tm.group(1) if tm else b"n"
+                    if t in (b"str", b"inlineStr", b"e"):
+                        v = unescape(raw)
+                    elif t == b"b":
+                        v = raw.strip() == "1"
+                    else:
+                        try:
+                            v = float(raw)
+                        except ValueError:
+                            continue
+                    vals[int(rm.group(2)), col_index(rm.group(1).decode())] = v
+        return out
+    except Exception:
+        return None
+
+
+def _rows(ws):
+    return ws.iter_rows(min_row=1, min_col=1, values_only=True)
+
+
+def _load_sheet(ws, results: dict) -> Sheet:
+    cells: dict = {}
+    arrays = []
+    for r, row in enumerate(_rows(ws), 1):
+        for c, f in enumerate(row, 1):
+            if f is None or f == "":
+                continue
+            text = getattr(f, "text", None)  # ArrayFormula, DataTableFormula
+            if text is not None:
+                cells[r, c] = Cell("formula", text if text.startswith("=") else "=" + text,
+                                   results.get((r, c)))
+                if getattr(f, "ref", None):
+                    arrays.append((r, c, f.ref))
+            elif isinstance(f, str) and f.startswith("="):
+                cells[r, c] = Cell("formula", f, results.get((r, c)))
+            else:
+                cells[r, c] = Cell("value", None, f)
+    for r, c, ref in arrays:  # the other cells of an array formula or spill are its output
+        try:
+            r1, c1, r2, c2 = _bounds(ref)
+        except ValueError:
+            continue
+        for (rr, cc), cell in cells.items():
+            if r1 <= rr <= r2 and c1 <= cc <= c2 and (rr, cc) != (r, c) and cell.kind == "value":
+                cell.kind = "result"
+    nrows = max((r for r, _ in cells), default=0)
+    ncols = max((c for _, c in cells), default=0)
+    return Sheet(ws.title, cells, nrows, ncols)
+
+
+def _bounds(ref: str):
+    from openpyxl.utils.cell import range_boundaries
+    c1, r1, c2, r2 = range_boundaries(ref)
+    return r1, c1, r2, c2
+
+
+# ---------------------------------------------------------------------------------------- formulas
+
+def _tokens(formula: str):
+    try:
+        return fp.tokenize(formula[1:] if formula.startswith("=") else formula)
+    except (fp.FormulaSyntaxError, Unsupported):
+        return None
+
+
+def _cell_tokens(cell: Cell):
+    if cell.toks is None:
+        cell.toks = _tokens(cell.f) or []
+    return cell.toks or None
+
+
+def _abs(flag: bool, n: int, home: int, letter: str) -> str:
+    return f"${n}" if flag else f"{letter}[{n - home}]"
+
+
+_REF_RE = re.compile(r"(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(!])")
+
+
+@functools.lru_cache(maxsize=4096)
+def _col(letters: str) -> int:
+    return col_index(letters)
+
+
+def relative_key(cell: Cell, r: int, c: int) -> str:
+    """The formula with cell references written relative to its cell, so that copies of a formula
+    and a formula moved by an inserted row look the same. Only used to line rows and columns up, so
+    a quick regex will do (a reference inside a string at worst makes alignment slightly worse)."""
+    def rel(m):
+        ac, letters, ar, row = m.groups()
+        col = f"${letters.upper()}" if ac else f"C[{_col(letters) - c}]"
+        return f"{col}{'$' + row if ar else f'R[{int(row) - r}]'}"
+    return _REF_RE.sub(rel, cell.f)
+
+
+def canonical(formula: str | Cell, mapref=None) -> str:
+    """Formula text (or a formula cell's) for comparing: case and spacing ignored, references
+    normalized and, when mapref is given, moved through it (mapref(RefInfo) -> RefInfo, or None
+    for #REF!)."""
+    if isinstance(formula, Cell):
+        toks, formula = _cell_tokens(formula), formula.f
+    else:
+        toks = _tokens(formula)
+    if toks is None:
+        return formula
+    out = []
+    for t in toks:
+        if t.kind == fp.REFT:
+            i = mapref(t.ref) if mapref else t.ref
+            if i is None:
+                out.append("#REF!")
+            else:
+                out.append(f"<{(i.sheet or '').casefold()}!{i.kind}{i.r1},{i.c1},{i.r2},{i.c2},"
+                           f"{i.ar1:d}{i.ac1:d}{i.ar2:d}{i.ac2:d}{i.trim}>")
+        elif t.kind == fp.STR:
+            out.append(t.text)
+        else:
+            out.append(t.text.upper())
+    return "".join(out)
+
+
+def display(formula: str) -> str:
+    try:
+        return fp.to_display(formula)
+    except Exception:
+        return formula
+
+
+# --------------------------------------------------------------------------------------- alignment
+
+def align(a: list, b: list, sim, threshold: float) -> list:
+    """Line up sequences a and b: a list of (i, j) index pairs in order, with i or j None where an
+    item has no partner. Maximizes the total similarity of the matched pairs (dynamic programming,
+    so only for short sequences)."""
+    n, m = len(a), len(b)
+    score = [[0.0] * (m + 1) for _ in range(n + 1)]
+    sims = [[0.0] * m for _ in range(n)]
+    for i in range(n - 1, -1, -1):
+        row, below, si = score[i], score[i + 1], sims[i]
+        for j in range(m - 1, -1, -1):
+            best = below[j] if below[j] > row[j + 1] else row[j + 1]
+            s = sim(a[i], b[j])
+            si[j] = s
+            if s >= threshold and below[j + 1] + s > best:
+                best = below[j + 1] + s
+            row[j] = best
+    pairs, i, j = [], 0, 0
+    while i < n and j < m:
+        s = sims[i][j]
+        if s >= threshold and score[i][j] == score[i + 1][j + 1] + s:
+            pairs.append((i, j))
+            i, j = i + 1, j + 1
+        elif score[i][j] == score[i + 1][j]:
+            pairs.append((i, None))
+            i += 1
+        else:
+            pairs.append((None, j))
+            j += 1
+    pairs += [(k, None) for k in range(i, n)] + [(None, k) for k in range(j, m)]
+    return pairs
+
+
+def align_long(a: list, b: list, sim, threshold: float, limit: int = 40_000) -> list:
+    """align() for long sequences: exact matches found with difflib, the stretches between them
+    lined up by similarity when small enough, or position by position."""
+    pairs = []
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=len(a) + len(b) > 20_000)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            pairs += zip(range(i1, i2), range(j1, j2))
+        elif op == "delete":
+            pairs += [(i, None) for i in range(i1, i2)]
+        elif op == "insert":
+            pairs += [(None, j) for j in range(j1, j2)]
+        elif i2 - i1 == j2 - j1:
+            pairs += zip(range(i1, i2), range(j1, j2))
+        elif (i2 - i1) * (j2 - j1) <= limit:
+            pairs += [(None if i is None else i + i1, None if j is None else j + j1)
+                      for i, j in align(a[i1:i2], b[j1:j2], sim, threshold)]
+        else:
+            k = min(i2 - i1, j2 - j1)
+            pairs += zip(range(i1, i1 + k), range(j1, j1 + k))
+            pairs += [(i, None) for i in range(i1 + k, i2)] + [(None, j) for j in range(j1 + k, j2)]
+    return pairs
+
+
+def _set_sim(a: set, b: set) -> float:
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)
+
+
+def _row_sim(a: tuple, b: tuple) -> float:
+    same = total = 0
+    for x, y in zip(a, b):
+        if x is not None or y is not None:
+            total += 1
+            same += x == y
+    return same / total if total else 1.0
+
+
+def _past_end(pairs: list) -> list:
+    """Rows (or columns) after the last pair that lined up didn't push anything along, so they
+    pair with the same row on the other side, empty or not, rather than counting as inserted."""
+    last = max((k for k, (i, j) in enumerate(pairs) if i is not None and j is not None), default=-1)
+    tail = 0 if last < 0 else pairs[last][1] - pairs[last][0]
+    if last < 0 and any(i is None for i, j in pairs) and any(j is None for i, j in pairs):
+        return pairs  # nothing in common at all
+    end = {i + tail for i, j in pairs[last + 1:] if i is not None}
+    end |= {j for i, j in pairs[last + 1:] if j is not None}
+    return pairs[:last + 1] + [(k - tail, k) for k in sorted(end)]
+
+
+class AxisMap:
+    """Old row (or column) numbers to new ones, from an alignment."""
+
+    def __init__(self, pairs: list, n_old: int):
+        self.fwd = {i: j for i, j in pairs if i is not None and j is not None}
+        self.n_old = n_old
+        last = max(self.fwd, default=None)
+        self.tail = 0 if last is None else self.fwd[last] - last
+        self.identity = all(i == j for i, j in self.fwd.items()) and all(k in self.fwd for k in range(1, n_old + 1))
+
+    def at(self, x: int, side: int = 0):
+        """side 0: a single cell (None if deleted); +1: a range's first row, moving down to the
+        next row that survived; -1: a range's last row, moving up."""
+        if x > self.n_old:
+            return x + self.tail
+        y = self.fwd.get(x)
+        if y is not None or side == 0:
+            return y
+        while 1 <= x <= self.n_old:
+            x += side
+            if x in self.fwd:
+                return self.fwd[x]
+        return x + self.tail if x > self.n_old else None
+
+
+@dataclass
+class SheetPair:
+    old: Sheet
+    new: Sheet
+    keys_old: dict = field(default_factory=dict)
+    keys_new: dict = field(default_factory=dict)
+    rows: list = field(default_factory=list)  # (old row | None, new row | None)
+    cols: list = field(default_factory=list)
+    rowmap: AxisMap | None = None
+    colmap: AxisMap | None = None
+
+
+def cell_key(cell: Cell, r: int, c: int):
+    if cell.kind == "formula":
+        return "f" + relative_key(cell, r, c)
+    if cell.kind == "result":
+        return "r"
+    return ("v", _value_key(cell.v))
+
+
+def keys(sheet: Sheet) -> dict:
+    return {rc: cell_key(cell, *rc) for rc, cell in sheet.cells.items()}
+
+
+def line_up(p: SheetPair):
+    o, n = p.old, p.new
+    # columns: a column's set of cell keys hardly changes when rows are inserted
+    ocols = [set() for _ in range(o.ncols)]
+    ncols = [set() for _ in range(n.ncols)]
+    for (r, c), k in p.keys_old.items():
+        ocols[c - 1].add(k)
+    for (r, c), k in p.keys_new.items():
+        ncols[c - 1].add(k)
+    if len(ocols) == len(ncols) and all(_set_sim(x, y) >= 0.8 for x, y in zip(ocols, ncols)):
+        cols = [(i, i) for i in range(len(ocols))]
+    elif len(ocols) * len(ncols) <= 90_000:
+        # Editing cells is much commoner than replacing a column, so columns with anything in
+        # common may pair; maximizing the total similarity still finds inserted columns.
+        cols = align(ocols, ncols, _set_sim, 0.01)
+    else:
+        cols = align_long([frozenset(x) for x in ocols], [frozenset(x) for x in ncols],
+                          _set_sim, 0.3)
+    p.cols = _past_end([(None if i is None else i + 1, None if j is None else j + 1) for i, j in cols])
+    matched = [(i, j) for i, j in p.cols if i is not None and j is not None]
+    # rows: each row's keys in the columns both versions have
+    ocol = {i: k for k, (i, _) in enumerate(matched)}
+    ncol = {j: k for k, (_, j) in enumerate(matched)}
+    orows = [[None] * len(matched) for _ in range(o.nrows)]
+    nrows = [[None] * len(matched) for _ in range(n.nrows)]
+    for (r, c), k in p.keys_old.items():
+        if c in ocol:
+            orows[r - 1][ocol[c]] = k
+    for (r, c), k in p.keys_new.items():
+        if c in ncol:
+            nrows[r - 1][ncol[c]] = k
+    # rows with cells only in deleted/inserted columns still need to differ from empty rows
+    for (r, c) in o.cells:
+        if c not in ocol:
+            orows[r - 1].append(("x", c))
+    for (r, c) in n.cells:
+        if c not in ncol:
+            nrows[r - 1].append(("x", c))
+    rows = align_long([tuple(x) for x in orows], [tuple(x) for x in nrows], _row_sim, 0.3)
+    p.rows = _past_end([(None if i is None else i + 1, None if j is None else j + 1) for i, j in rows])
+    p.rowmap = AxisMap(p.rows, o.nrows)
+    p.colmap = AxisMap(p.cols, o.ncols)
+
+
+def pair_sheets(old: Book, new: Book):
+    """(pairs, added new sheets, removed old sheets). Sheets pair by name; of the rest, ones
+    with mostly the same contents are taken to be renamed."""
+    by_name = {s.name.casefold(): s for s in old.sheets}
+    pairs, added = [], []
+    for s in new.sheets:
+        o = by_name.pop(s.name.casefold(), None)
+        if o is not None:
+            pairs.append(SheetPair(o, s))
+        else:
+            added.append(s)
+    removed = [s for s in old.sheets if s.name.casefold() in by_name]
+    if added and removed:
+        sets = {id(s): set(keys(s).values()) for s in added + removed}
+        # a sheet in the same place in the list needs less in common
+        place = {id(s): k for k, s in enumerate(old.sheets)} | {id(s): k for k, s in enumerate(new.sheets)}
+        cands = sorted(((_set_sim(sets[id(a)], sets[id(r)]) + 0.3 * (place[id(a)] == place[id(r)]), i, k)
+                        for i, a in enumerate(added) for k, r in enumerate(removed)), reverse=True)
+        used_a, used_r = set(), set()
+        for s, i, k in cands:
+            if s >= 0.5 and i not in used_a and k not in used_r:
+                used_a.add(i)
+                used_r.add(k)
+                pairs.append(SheetPair(removed[k], added[i]))
+        added = [a for i, a in enumerate(added) if i not in used_a]
+        removed = [r for k, r in enumerate(removed) if k not in used_r]
+    order = {id(s): k for k, s in enumerate(new.sheets)}
+    pairs.sort(key=lambda p: order[id(p.new)])
+    return pairs, added, removed
+
+
+def make_mapper(pairs: list):
+    """mapref(home old sheet name) -> function moving an old RefInfo to the new workbook."""
+    sheets = {p.old.name.casefold(): p for p in pairs}
+    unmoved = all(p.old.name == p.new.name and p.rowmap.identity and p.colmap.identity for p in pairs)
+
+    def for_sheet(home: str | None):
+        def mapref(info):
+            name = info.sheet or home
+            p = sheets.get(name.casefold()) if name else None
+            if p is None:  # another workbook, or a sheet that was deleted
+                return info
+            new = fp.RefInfo(**info.__dict__)
+            if info.sheet is not None:
+                new.sheet = p.new.name
+            rows, cols = p.rowmap, p.colmap
+            if info.kind == "cell":
+                new.r1 = new.r2 = rows.at(info.r1)
+                new.c1 = new.c2 = cols.at(info.c1)
+            else:
+                if info.kind in ("range", "row"):
+                    new.r1, new.r2 = rows.at(info.r1, 1), rows.at(info.r2, -1)
+                if info.kind in ("range", "col"):
+                    new.c1, new.c2 = cols.at(info.c1, 1), cols.at(info.c2, -1)
+            if None in (new.r1, new.r2, new.c1, new.c2) or new.r1 > new.r2 or new.c1 > new.c2:
+                return None
+            return new
+        mapref.unmoved = unmoved  # nothing moved: every reference maps to itself
+        return mapref
+    return for_sheet
+
+
+# --------------------------------------------------------------------------------------- comparing
+
+def _value_key(v):
+    if isinstance(v, bool):
+        return ("b", v)
+    if isinstance(v, (int, float)):
+        return ("n", float(f"{v:.15g}"))
+    if isinstance(v, (dt.datetime, dt.date, dt.time, dt.timedelta)):
+        return ("d", v)
+    return ("s", v)
+
+
+def same_value(a, b) -> bool:
+    return _value_key(a) == _value_key(b)
+
+
+def fmt_value(v) -> str:
+    if v is None:
+        return "(empty)"
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float):
+        return f"{v:.15g}"
+    if isinstance(v, dt.datetime):
+        return v.isoformat(" ").removesuffix(" 00:00:00")
+    if isinstance(v, str):
+        if v in ERROR_CODES:  # files store errors as their text
+            return v
+        s = v if len(v) <= 60 else v[:57] + "…"
+        return '"' + s.replace("\n", "↵") + '"'
+    return str(v)
+
+
+def fmt_cell(cell: Cell | None) -> str:
+    if cell is None:
+        return "(empty)"
+    if cell.kind == "formula":
+        return display(cell.f)
+    if cell.kind == "result":
+        return fmt_value(cell.v) + " (array output)"
+    return fmt_value(cell.v)
+
+
+def addr(r: int, c: int) -> str:
+    return f"{col_letter(c)}{r}"
+
+
+@dataclass
+class Change:
+    sign: str  # "+", "-", "~", "=" (a formula result)
+    where: str
+    old: str = ""
+    new: str = ""
+    was: str = ""  # the old address, when the cell moved
+
+
+@dataclass
+class SheetDiff:
+    title: str
+    lines: list = field(default_factory=list)  # Change, or ("row"/"col", sign, word, (first, last), cells)
+    results: list = field(default_factory=list)
+    status: str = ""  # "added", "removed" or ""
+    count: int = 0  # cells in an added or removed sheet
+
+
+def diff_sheet(p: SheetPair, mapref) -> SheetDiff:
+    o, n = p.old, p.new
+    title = n.name if o.name == n.name else f"{n.name}  (renamed from {o.name})"
+    d = SheetDiff(title)
+    ins_cols = [j for i, j in p.cols if i is None]
+    del_cols = [i for i, j in p.cols if j is None]
+    matched_cols = [(i, j) for i, j in p.cols if i is not None and j is not None]
+    def structural(sign: str, axis: str, k: int, cells: list):
+        prev = d.lines[-1] if d.lines else None
+        if not cells and prev and not isinstance(prev, Change) and prev[:2] == (axis, sign) \
+                and not prev[4] and prev[3][1] == k - 1:
+            d.lines[-1] = (axis, sign, prev[2], (prev[3][0], k), [])
+        else:
+            d.lines.append((axis, sign, axis.replace("col", "column"), (k, k), cells))
+
+    for c in del_cols:
+        structural("-", "col", c, [(addr(r, cc), fmt_cell(x)) for (r, cc), x in sorted(o.cells.items()) if cc == c])
+    for c in ins_cols:
+        structural("+", "col", c, [(addr(r, cc), fmt_cell(x)) for (r, cc), x in sorted(n.cells.items()) if cc == c])
+    ocells, ncells = o.cells, n.cells
+    for i, j in p.rows:
+        if j is None:
+            structural("-", "row", i, [(addr(i, c), fmt_cell(ocells[i, c]))
+                                       for c in range(1, o.ncols + 1) if (i, c) in ocells])
+            continue
+        if i is None:
+            structural("+", "row", j, [(addr(j, c), fmt_cell(ncells[j, c]))
+                                       for c in range(1, n.ncols + 1) if (j, c) in ncells])
+            continue
+        for ci, cj in matched_cols:
+            oc, nc = ocells.get((i, ci)), ncells.get((j, cj))
+            if oc is None and nc is None:
+                continue
+            ch = compare(oc, nc, mapref)
+            if ch is None:
+                continue
+            ch.where = addr(j, cj)
+            if (i, ci) != (j, cj):
+                ch.was = addr(i, ci)
+            (d.results if ch.sign == "=" else d.lines).append(ch)
+    return d
+
+
+def compare(oc: Cell | None, nc: Cell | None, mapref) -> Change | None:
+    ok, nk = oc and oc.kind, nc and nc.kind
+    if ok == nk == "formula":
+        if not (oc.f == nc.f and mapref.unmoved) and canonical(oc, mapref) != canonical(nc):
+            return Change("~", "", display(oc.f), display(nc.f))
+        if oc.v is not None and nc.v is not None and not same_value(oc.v, nc.v):
+            return Change("=", "", fmt_value(oc.v), fmt_value(nc.v))
+        return None
+    if ok in (None, "result") and nk in (None, "result"):
+        a, b = oc.v if oc else None, nc.v if nc else None
+        return None if same_value(a, b) else Change("=", "", fmt_value(a), fmt_value(b))
+    if ok == nk == "value" and same_value(oc.v, nc.v):
+        return None
+    sign = "+" if ok in (None, "result") else "-" if nk in (None, "result") else "~"
+    return Change(sign, "", fmt_cell(oc), fmt_cell(nc))
+
+
+def diff_names(old: dict, new: dict, pairs: list, mapper) -> list:
+    renamed = {p.old.name.casefold(): p.new.name for p in pairs}
+
+    def rekey(k: str) -> str:
+        if "!" in k:
+            s, name = k.rsplit("!", 1)
+            return f"{renamed.get(s.casefold(), s)}!{name}"
+        return k
+
+    out = []
+    mapref = mapper(None)
+    olds = {rekey(k).casefold(): (k, v) for k, v in old.items()}
+    news = {k.casefold(): (k, v) for k, v in new.items()}
+    for key in sorted(olds.keys() | news.keys()):
+        if key not in news:
+            k, v = olds[key]
+            out.append(Change("-", k, display("=" + v)))
+        elif key not in olds:
+            k, v = news[key]
+            out.append(Change("+", k, "", display("=" + v)))
+        else:
+            (ko, vo), (kn, vn) = olds[key], news[key]
+            if canonical("=" + vo, mapref) != canonical("=" + vn):
+                out.append(Change("~", kn, display("=" + vo), display("=" + vn)))
+    return out
+
+
+# ---------------------------------------------------------------------------------------- printing
+
+class Style:
+    def __init__(self, on: bool):
+        c = (lambda code: f"\033[{code}m") if on else (lambda code: "")
+        self.bold, self.dim, self.reset = c("1"), c("2"), c("0")
+        self.red, self.green, self.yellow, self.cyan = c("31"), c("32"), c("33"), c("36")
+
+    def sign(self, s: str) -> str:
+        return {"+": self.green, "-": self.red, "~": self.yellow, "=": self.dim}.get(s, "")
+
+
+def render(out: list, st: Style, header: str, diffs: list, order: tuple | None, names: list,
+           show_results: bool, show_cells: int):
+    w = out.append
+    w(f"{st.bold}{header}{st.reset}")
+    if order:
+        w("")
+        w(f"{st.yellow}~{st.reset} {st.bold}sheet order{st.reset}  {', '.join(order[0])}")
+        w(f"               → {', '.join(order[1])}")
+    for d in diffs:
+        if d.status:
+            sign = "+" if d.status == "added" else "-"
+            w("")
+            w(f"{st.sign(sign)}{sign} sheet {d.title}{st.reset}  "
+              f"{st.dim}({d.count} cell{'s' if d.count != 1 else ''}){st.reset}")
+            continue
+        if not d.lines and not d.results:
+            continue
+        w("")
+        w(f"{st.bold}{st.cyan}{d.title}{st.reset}")
+        width = max([len(x.where) for x in d.lines if isinstance(x, Change)]
+                    + [len(x.where) for x in d.results] + [3])
+        for x in d.lines:
+            if isinstance(x, Change):
+                change_line(w, st, x, width)
+            else:
+                axis, sign, word, (k1, k2), cells = x
+                name = col_letter if axis == "col" else str
+                label = f"{word} {name(k1)}" if k1 == k2 else f"{word}s {name(k1)}–{name(k2)}"
+                note = f"{len(cells)} cell{'s' if len(cells) != 1 else ''}" if cells else "empty"
+                w(f"  {st.sign(sign)}{sign} {label}{st.reset}  {st.dim}({note}){st.reset}")
+                shown = cells if show_cells < 0 else cells[:show_cells]
+                for a, text in shown:
+                    w(f"      {st.dim}{a.ljust(width)}{st.reset}  {text}")
+                if len(shown) < len(cells):
+                    w(f"      {st.dim}… {len(cells) - len(shown)} more (-v lists them all){st.reset}")
+        if d.results:
+            if show_results:
+                for x in d.results:
+                    change_line(w, st, x, width, dim=True)
+            else:
+                k = len(d.results)
+                w(f"  {st.dim}= {k} formula result{'s' if k != 1 else ''} changed "
+                  f"(--results lists them){st.reset}")
+    if names:
+        w("")
+        w(f"{st.bold}{st.cyan}Defined names{st.reset}")
+        width = max(len(x.where) for x in names)
+        for x in names:
+            change_line(w, st, x, width)
+
+
+def change_line(w, st: Style, x: Change, width: int, dim: bool = False):
+    col = st.sign(x.sign)
+    was = f"  {st.dim}(was {x.was}){st.reset}" if x.was else ""
+    head = f"  {col}{x.sign}{st.reset} {x.where.ljust(width)}  "
+    if x.sign == "+":
+        w(f"{head}{st.green}{x.new}{st.reset}{was}")
+    elif x.sign == "-":
+        w(f"{head}{st.red}{x.old}{st.reset}{was}")
+    elif len(x.old) + len(x.new) + width <= 70:
+        w(f"{head}{st.dim if dim else ''}{x.old} {st.reset}{col}→{st.reset} "
+          f"{st.dim if dim else ''}{x.new}{st.reset}{was}")
+    else:
+        w(f"{head.rstrip()}{was}")
+        pad = " " * (width + 6)
+        w(f"{pad}{st.red}- {x.old}{st.reset}")
+        w(f"{pad}{st.green}+ {x.new}{st.reset}")
+
+
+def diff_books(old: Book, new: Book, header: str, o, st: Style) -> tuple[list, bool]:
+    if o.sheet:
+        want = o.sheet.casefold()
+        old = Book([s for s in old.sheets if s.name.casefold() == want], {})
+        new = Book([s for s in new.sheets if s.name.casefold() == want], {})
+        if not old.sheets and not new.sheets:
+            raise Failure(f"no sheet called {o.sheet!r}")
+    pairs, added, removed = pair_sheets(old, new)
+    for p in pairs:
+        p.keys_old, p.keys_new = keys(p.old), keys(p.new)
+        line_up(p)
+    mapper = make_mapper(pairs)
+    diffs = []
+    pos = {id(p.new): p for p in pairs}
+    for s in new.sheets:
+        p = pos.get(id(s))
+        if p is None:
+            diffs.append(SheetDiff(s.name, status="added", count=len(s.cells)))
+        else:
+            diffs.append(diff_sheet(p, mapper(p.old.name)))
+    for s in removed:
+        diffs.append(SheetDiff(s.name, status="removed", count=len(s.cells)))
+    old_order = [p.new.name for p in sorted(pairs, key=lambda p: old.sheets.index(p.old))]
+    new_order = [p.new.name for p in pairs]
+    order = (old_order, new_order) if old_order != new_order else None
+    names = diff_names(old.names, new.names, pairs, mapper)
+    changed = bool(order or names or any(d.status or d.lines or d.results for d in diffs))
+    out: list = []
+    if changed:
+        render(out, st, header, diffs, order, names, o.results, -1 if o.verbose else 8)
+    else:
+        out.append(f"{st.bold}{header}{st.reset}")
+        out.append("No differences.")
+    return out, changed
+
+
+# ------------------------------------------------------------------------------------------- input
+
+def read_file(path: str) -> bytes:
+    if path == "-":
+        return sys.stdin.buffer.read()
+    if path == os.devnull:
+        return b""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError as e:
+        raise Failure(f"{path}: {e.strerror}") from None
+
+
+def git_version(path: str, rev: str) -> bytes:
+    d, base = os.path.split(os.path.abspath(path))
+    p = subprocess.run(["git", "-C", d, "show", f"{rev}:./{base}"], capture_output=True)
+    if p.returncode:
+        msg = p.stderr.decode(errors="replace").strip().splitlines()
+        raise Failure(f"git show {rev}:{base}: {msg[-1] if msg else 'failed'}")
+    return p.stdout
+
+
+def sources(o) -> tuple[bytes, bytes, str]:
+    """(old bytes, new bytes, header)."""
+    files = o.files
+    if len(files) == 7 and o.rev is None:  # git's diff.<driver>.command / GIT_EXTERNAL_DIFF
+        name, old, new = files[0], files[1], files[4]
+        return read_file(old), read_file(new), f"xldiff {name}"
+    if len(files) > 2:
+        raise Failure("give at most two files")
+    rev = o.rev or ("HEAD" if o.git else None)
+    if len(files) == 2:
+        if rev:
+            raise Failure("--git and --rev compare one file with git; give one file")
+        return read_file(files[0]), read_file(files[1]), f"xldiff {files[0]} → {files[1]}"
+    if len(files) == 1:
+        path = files[0]
+        rev = rev or "HEAD"
+        return git_version(path, rev), read_file(path), f"xldiff {path}: {rev} → working copy"
+
+    fmt = os.environ.get("TSE_FORMAT")
+    path = os.environ.get("TSE_FILE", "")
+    if fmt == "xlsx":  # :pipe -x: stdin is the workbook as it is in tse
+        if not path:
+            if not rev:
+                raise Failure("the workbook hasn't been saved, so there's nothing to compare with")
+            raise Failure("the workbook hasn't been saved, so it has no git history")
+        new = sys.stdin.buffer.read()
+        base = os.path.basename(path)
+        if rev:
+            return git_version(path, rev), new, f"xldiff {base}: {rev} → tse (unsaved changes included)"
+        return read_file(path), new, f"xldiff {base}: saved file → tse (unsaved changes)"
+    if fmt == "path":  # plain :pipe: stdin is the file path
+        path = sys.stdin.readline().strip() or path
+        rev = rev or "HEAD"
+        return git_version(path, rev), read_file(path), f"xldiff {os.path.basename(path)}: {rev} → saved file"
+    if fmt:
+        raise Failure("send it the whole workbook with -x: :pipe -x contrib/xldiff")
+    raise Failure("name two workbooks, or one to compare with git")
+
+
+def page(text: str, o) -> None:
+    if o.pager and sys.stdout.isatty():
+        pager = os.environ.get("XLDIFF_PAGER") or os.environ.get("PAGER") or "less"
+        env = dict(os.environ)
+        env.setdefault("LESS", "FRX")
+        try:
+            p = subprocess.Popen(pager, shell=True, stdin=subprocess.PIPE, env=env)
+            try:
+                p.communicate(text.encode())
+            except BrokenPipeError:
+                pass
+            return
+        except OSError:
+            pass
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="xldiff", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Show what changed between two versions of an Excel workbook.",
+        epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("files", nargs="*", help="OLD NEW, or one file to compare with git")
+    ap.add_argument("-g", "--git", action="store_true", help="compare with the last commit (HEAD)")
+    ap.add_argument("--rev", metavar="REV", help="compare with this git revision")
+    ap.add_argument("--sheet", metavar="NAME", help="only this sheet (from tse: --sheet \"$TSE_SHEET\")")
+    ap.add_argument("-r", "--results", action="store_true",
+                    help="list formula results that changed, not just how many")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="list every cell of inserted and deleted rows and columns")
+    ap.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    ap.add_argument("--no-pager", dest="pager", action="store_false", help="don't page the output")
+    ap.add_argument("--exit-code", action="store_true", help="exit with 1 if there are differences")
+    o = ap.parse_args(argv)
+
+    color = o.color == "always" or (o.color == "auto" and sys.stdout.isatty()
+                                    and not os.environ.get("NO_COLOR"))
+    try:
+        old_bytes, new_bytes, header = sources(o)
+        old, new = load(old_bytes), load(new_bytes)
+        out, changed = diff_books(old, new, header, o, Style(color))
+    except Failure as e:
+        print(f"xldiff: {e}", file=sys.stderr)
+        return 2
+    page("\n".join(out) + "\n", o)
+    return 1 if changed and o.exit_code else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

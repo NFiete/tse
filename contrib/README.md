@@ -51,3 +51,48 @@ The marker column is recognised when every non-empty cell in it is a marker word
 `--no-markers` to decide yourself. Numeric columns are right-aligned automatically. See
 `table2img --help` for the rest (`--title`, `--zebra`, `--transparent`, `--font`, `--size`,
 `-o file.svg|png|pdf`, …).
+
+## xldiff
+
+Shows what changed between two versions of a workbook, cell by cell:
+
+```
+:pipe -x contrib/xldiff          # unsaved changes: the workbook in tse against the saved file
+:pipe -x contrib/xldiff --git    # the workbook in tse against the last commit (--rev REV for another)
+:pipe contrib/xldiff             # the saved file against the last commit
+xldiff old.xlsx new.xlsx
+xldiff book.xlsx                 # against its last commit
+```
+
+```
+Data
+  + column B  (1 cell)
+      B1   "Code"
+  ~ C3   30 → 35  (was B3)
+  + row 4  (4 cells)
+      A4   "Central"
+      ...
+  - row 5  (4 cells)
+      ...
+  = 4 formula results changed (--results lists them)
+
+Overview  (renamed from Summary)
+  ~ B2   0.05 → 0.06
+```
+
+It lines the sheets up first, so an inserted row is reported once rather than as every cell below
+it changing, and formulas are compared after following the moves: `=A5` becoming `=A6` because a row
+went in above isn't a change, but a range that now covers different cells is. It also reports
+inserted, deleted, renamed and reordered sheets and changed defined names. Formula results that
+changed only because their inputs did are counted; `-r` lists them. Formatting, comments, tables and
+charts aren't compared. `--sheet "$TSE_SHEET"` limits it to the current sheet.
+
+To use it for `git diff` and `git log -p`:
+
+```
+git config diff.xlsx.command /path/to/contrib/xldiff
+echo '*.xlsx diff=xlsx' >> .gitattributes
+```
+
+Needs `python-openpyxl` and tse's `termse` package (found automatically when run from the source
+tree). The output goes through `$PAGER` (`less`) when it's a terminal; `--no-pager` turns that off.
