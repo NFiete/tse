@@ -285,6 +285,8 @@ HELP_TEXT = """\
   Enter / Tab                   confirm and move   (Esc cancels)
   arrows while typing =...      point at cells to insert references (Shift extends)
   F4                            cycle $ absolute / relative on the reference
+  Ctrl+G while editing          continue in $EDITOR (a pane on the left; each save updates
+                                the formula bar, quitting returns, :cq keeps the old text)
   Delete / Backspace            clear / clear and edit
   Ctrl+C  Ctrl+X  Ctrl+V        copy, cut, paste (formulas adjust like Excel)
   Ctrl+D / Ctrl+R               fill down / right

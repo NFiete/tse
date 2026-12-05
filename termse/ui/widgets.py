@@ -12,6 +12,8 @@ from textual.widgets import Input, Static
 
 from ..formula.parser import REFT, SREFT, FormulaSyntaxError, Unsupported, tokenize
 
+NEWLINE = "↵"
+
 
 class FormulaHighlighter(Highlighter):
     """Colors references in a formula with the same colors the grid uses to outline them."""
@@ -54,6 +56,27 @@ class FormulaInput(Input):
         if event.is_printable or event.key in ("backspace", "delete"):
             app.end_point()
         await super()._on_key(event)
+
+    # Line breaks (kept in formulas, as in Excel; Ctrl+G edits produce them) show as ↵, one cell wide.
+    @property
+    def _value(self) -> Text:
+        text = super()._value
+        if "\n" in text.plain:
+            text.plain = text.plain.replace("\n", NEWLINE)  # same length, so the colors stay put
+        return text
+
+    def _position_to_cell(self, position: int) -> int:
+        return cell_len(self.value[:position].replace("\n", NEWLINE).replace("\t", "    "))
+
+    def _cell_offset_to_index(self, offset: int) -> int:
+        offset += self.scroll_offset.x
+        cells = 0
+        for i, ch in enumerate(self.value):
+            w = 1 if ch == "\n" else cell_len(ch)
+            if cells <= offset < cells + w:
+                return i
+            cells += w
+        return max(0, min(offset, len(self.value)))
 
     def _on_paste(self, event: events.Paste) -> None:
         if self.app.editing is None:

@@ -142,6 +142,13 @@ class Sheet:
             self._build_colw()
         return self._colo.get(c, (0, False))
 
+    def row_height(self, r: int) -> float:
+        """Height of row r in points (the sheet default when the row has no custom height)."""
+        d = self.ws.row_dimensions.get(r)
+        if d is not None and d.ht is not None:
+            return float(d.ht)
+        return float(self.ws.sheet_format.defaultRowHeight or 15)
+
     def row_hidden(self, r: int) -> bool:
         d = self.ws.row_dimensions.get(r)
         return bool(d is not None and d.hidden)
@@ -1233,6 +1240,45 @@ class Workbook:
                     font = copy(cell.font)
                     font.color = None if rgb is None else "FF" + rgb
                     self.set_style(sheet, r, c, font=font)
+
+    def set_col_widths(self, sheet: Sheet, widths: dict[int, float], label: str = "Column width"):
+        """Set several column widths (in characters) as one undo step."""
+        from .structure import split_col_dims
+
+        if not widths:
+            return
+        prev = {c: sheet.col_width(c) for c in widths}
+        new = {c: (float(w), prev[c][1]) for c, w in widths.items()}
+
+        def apply(state):
+            for c, (w, hidden) in state.items():
+                split_col_dims(sheet.ws, c)
+                dim = sheet.ws.column_dimensions[col_letter(c)]
+                dim.width = w
+                dim.hidden = hidden
+            sheet.invalidate_layout()
+            self.modified = True
+
+        apply(new)
+        self.undo.push(UndoEntry(label, lambda: apply(prev), lambda: apply(new),
+                                 (sheet.name, Rect(1, min(widths), 1, max(widths)))))
+
+    def set_row_heights(self, sheet: Sheet, heights: dict[int, float], label: str = "Row height"):
+        """Set several row heights (in points) as one undo step."""
+        if not heights:
+            return
+        dims = sheet.ws.row_dimensions
+        prev = {r: dims[r].ht if r in dims else None for r in heights}
+        new = {r: float(h) for r, h in heights.items()}
+
+        def apply(state):
+            for r, h in state.items():
+                dims[r].ht = h
+            self.modified = True
+
+        apply(new)
+        self.undo.push(UndoEntry(label, lambda: apply(prev), lambda: apply(new),
+                                 (sheet.name, Rect(min(heights), 1, max(heights), 1))))
 
     def set_col_width(self, sheet: Sheet, c: int, width: float | None, hidden: bool | None = None):
         from .structure import split_col_dims

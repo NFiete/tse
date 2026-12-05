@@ -525,6 +525,9 @@ class TermSEApp(App):
             self.point = None
             self.refresh_status()
             return True
+        if key == "ctrl+g":
+            self.edit_in_editor()
+            return True
         if key == "f4":
             inp = self.formula
             text, pos = cycle_absolute(inp.value, inp.cursor_position)
@@ -550,6 +553,46 @@ class TermSEApp(App):
             if base in ("up", "down"):
                 return True
         return False
+
+    def edit_in_editor(self):
+        """Ctrl+G while editing: continue the edit in $VISUAL / $EDITOR, in a pane on the left (or
+        full-screen without pyte). Quitting the editor puts the text back in the formula bar."""
+        from . import editorpane
+
+        e = self.editing
+        if e is None:
+            return
+        inp = self.formula
+        self.end_point()
+
+        def put(text: str):
+            if self.editing is not e:
+                return
+            e.mode = "edit"  # arrows move in the text rather than confirming
+            inp.value = text
+            inp.cursor_position = len(text)
+
+        if editorpane.pyte is None:
+            try:
+                text = editorpane.edit_fullscreen(self, inp.value)
+            except SuspendNotSupported:
+                self.notify("Can't run an editor here", severity="error")
+                return
+            self.refresh()
+            if text is not None:
+                put(text)
+            return
+
+        def done(text):
+            if text is not None:
+                put(text)
+            if self.editing is e:
+                inp.focus()
+            self.refresh_status()
+
+        cell = addr(e.r, e.c) if e.sheet is self.grid.sheet else quote_sheet(e.sheet.name) + "!" + addr(e.r, e.c)
+        title = f"{cell} in {os.path.basename(editorpane.editor_command().split()[0])} — quit to return"
+        self.push_screen(editorpane.EditorPane(inp.value, title, on_save=put), done)
 
     def commit_edit(self, move=(1, 0), arrow: bool = False) -> bool:
         e = self.editing
@@ -822,12 +865,62 @@ class TermSEApp(App):
             if v is None:
                 return
             sel = g.selection
-            for c in range(sel.c1, min(sel.c2, sel.c1 + 500) + 1):
-                self.book.set_col_width(g.sheet, c, float(v))
+            cols = range(sel.c1, min(sel.c2, sel.c1 + 500) + 1)
+            self.book.set_col_widths(g.sheet, {c: float(v) for c in cols})
             self.after_change(layout=True)
 
         self.push_screen(InputDialog("Column width", "Width in characters:", f"{w:g}",
                                      validate=_validate_float(0, 255)), done)
+
+    def _size_cells(self):
+        """The selection's cells for dumping/setting sizes, with the axis they describe: a
+        one-row selection holds the widths of its columns, a one-column one the heights of its
+        rows. Returns (axis, [(index, (r, c))]) or None after telling the user."""
+        g = self.grid
+        sel = self.book.clip(g.sheet, g.selection)
+        if sel.r1 == sel.r2:
+            return "col", [(c, (sel.r1, c)) for c in range(sel.c1, sel.c2 + 1)]
+        if sel.c1 == sel.c2:
+            return "row", [(r, (r, sel.c1)) for r in range(sel.r1, sel.r2 + 1)]
+        self.set_message("Select a single row (column widths) or a single column (row heights)")
+        return None
+
+    def dump_sizes(self):
+        """Write the column widths (characters) or row heights (points) into the selection."""
+        if not self._need_grid() or (found := self._size_cells()) is None:
+            return
+        axis, cells = found
+        g = self.grid
+        sheet = g.sheet
+        size = sheet.row_height if axis == "row" else (lambda c: sheet.col_width(c)[0])
+        what = "row heights" if axis == "row" else "column widths"
+        with self.book.transaction(f"Dump {what}", (sheet.name, g.selection)):
+            for i, (r, c) in cells:
+                self.book.set_raw(sheet, r, c, size(i))
+        self.set_message(f"Wrote {len(cells)} {what}")
+        self.after_change()
+
+    def set_sizes(self):
+        """Set column widths (characters) or row heights (points) from the selected cells."""
+        if not self._need_grid() or (found := self._size_cells()) is None:
+            return
+        axis, cells = found
+        sheet = self.grid.sheet
+        top = 409 if axis == "row" else 255
+        sizes = {}
+        for i, (r, c) in cells:
+            v = self.book.get_value(sheet, r, c)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= top:
+                sizes[i] = float(v)
+        if axis == "row":
+            self.book.set_row_heights(sheet, sizes)
+        else:
+            self.book.set_col_widths(sheet, sizes)
+        what = "row heights" if axis == "row" else "column widths"
+        skipped = len(cells) - len(sizes)
+        self.set_message(f"Set {len(sizes)} {what}"
+                         + (f" (skipped {skipped} cells without a size 0–{top})" if skipped else ""))
+        self.after_change(layout=True)
 
     def autofit(self):
         g = self.grid
@@ -2173,6 +2266,8 @@ class TermSEApp(App):
                          else "Excel keys on")
 
     def check_action(self, action: str, parameters) -> bool | None:
+        if action in ("quit_app", "command_palette") and type(self.focused).__name__ == "TermView":
+            return False  # Ctrl+Q / Ctrl+P belong to the editor running in the pane
         if action == "menu_move":
             return self._menu() is not None
         if action in ("vi_search", "vi_command"):
@@ -2224,6 +2319,12 @@ class TermSEApp(App):
         yield C("Delete columns", "Delete the selected columns", lambda: self._do_row_col("delete", "col"))
         yield C("Column width…", "Set the width of the selected columns", self.set_width_dialog)
         yield C("Autofit column width", "Fit selected columns to their contents", self.autofit)
+        yield C("Dump sizes into cells",
+                "Write column widths (one-row selection) or row heights (one-column selection) "
+                "into the selected cells", self.dump_sizes)
+        yield C("Set sizes from cells",
+                "Set column widths (one-row selection) or row heights (one-column selection) "
+                "from the numbers in the selected cells", self.set_sizes)
         yield C("Hide columns", "Hide the selected columns", lambda: self.hide("col", True))
         yield C("Unhide columns", "Unhide columns within the selection", lambda: self.hide("col", False))
         yield C("Hide rows", "Hide the selected rows", lambda: self.hide("row", True))

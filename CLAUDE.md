@@ -8,7 +8,7 @@ See README.md for user-facing features and compatibility limits.
 
 ## Environment
 
-- Python 3.11+, dependencies `textual` and `openpyxl` (optional `lxml`). Use the Arch system
+- Python 3.11+, dependencies `textual` and `openpyxl` (optional `lxml`, `pyte`). Use the Arch system
   packages (`python-textual`, `python-openpyxl`, `python-pytest`, `python-pytest-asyncio`); do not
   pip-install or create a venv. Ask the user if something is missing.
 - There is no build step and no linter configured.

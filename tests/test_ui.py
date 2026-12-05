@@ -540,3 +540,56 @@ async def test_ctrl_keys_move_in_menus(tmp_path):
         await pilot.press("ctrl+p")
         await pilot.pause(0.1)
         assert isinstance(app.screen, CommandPalette)
+
+
+@pytest.mark.asyncio
+async def test_dump_and_set_sizes(tmp_path):
+    path = str(tmp_path / "sizes.xlsx")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.column_dimensions["B"].width = 20
+    ws.row_dimensions[3].height = 30
+    wb.save(path)
+    app = TermSEApp(path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _ready(app, pilot)
+        g, book = app.grid, app.book
+        sheet = g.sheet
+        # one row: column widths
+        g.set_cursor(1, 1)
+        g.set_cursor(1, 3, extend=True)
+        app.dump_sizes()
+        assert val(app, "B1") == 20 and val(app, "A1") == sheet.col_width(1)[0]
+        # one column: row heights
+        g.set_cursor(2, 5)
+        g.set_cursor(4, 5, extend=True)
+        app.dump_sizes()
+        assert [val(app, a) for a in ("E2", "E3", "E4")] == [15, 30, 15]
+        # neither: refused
+        g.set_cursor(1, 1)
+        g.set_cursor(2, 2, extend=True)
+        app.set_sizes()
+        assert "single row" in app.message
+        # set widths from the dumped row (one cell edited, one not a number)
+        with book.transaction("t"):
+            book.set_raw(sheet, 1, 1, 12)
+            book.set_raw(sheet, 1, 3, "wide")
+        g.set_cursor(1, 1)
+        g.set_cursor(1, 3, extend=True)
+        app.set_sizes()
+        assert sheet.col_width(1)[0] == 12 and sheet.col_width(2)[0] == 20
+        assert "skipped 1" in app.message
+        # set heights from a formula, as one undo step
+        with book.transaction("t"):
+            book.set_raw(sheet, 2, 5, "=E3*2")
+        g.set_cursor(2, 5)
+        g.set_cursor(4, 5, extend=True)
+        app.set_sizes()
+        assert sheet.row_height(2) == 60 and sheet.row_height(4) == 15
+        book.undo.undo()
+        assert sheet.row_height(2) == 15 and sheet.ws.row_dimensions[2].ht is None
+        book.undo.redo()
+        await pilot.press("ctrl+s")
+        await pilot.pause(0.1)
+    ws = openpyxl.load_workbook(path).active
+    assert ws.row_dimensions[2].height == 60 and ws.column_dimensions["A"].width == 12
