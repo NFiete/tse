@@ -65,6 +65,12 @@ def _load(path: str) -> Workbook:
     book.adopt_arrays(_dynamic_anchors(book, path))
     book.initial_calc()
     book.warnings = detect_unpreservable(path)
+    try:
+        from .drawings import read_shapes
+
+        read_shapes(path, book)
+    except Exception:  # noqa: BLE001 - shapes are a read-only extra; never block opening the file
+        pass
     return book
 
 

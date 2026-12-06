@@ -307,6 +307,8 @@ HELP_TEXT = """\
                                 (name, range, totals row, convert to range); formulas can use
                                 Table1\\[Column], Table1\\[#Totals] and \\[@Column] inside the table;
                                 Ctrl+P "Table: expand down to data" takes in rows added below it
+  Alt+F10                       text boxes in the file (read only): list, full text, go to;
+                                cells with one have ◥ on their border and show it in the status bar
 
 [b]Files[/b]
   Ctrl+S / F12                  save / save as  (.xlsx, .xlsm, .csv)
@@ -705,5 +707,156 @@ class NameManagerDialog(ModalScreen):
     def action_close(self):
         if self.focused is self.query_one("#search", Input):
             self._clear_search()
+            return
+        self.dismiss(None)
+
+
+class TextBoxesDialog(ModalScreen):
+    """Every text box in the workbook (read-only): a list, the full text of the highlighted one, and Go to."""
+
+    DEFAULT_CSS = DIALOG_CSS + """
+    TextBoxesDialog #dialog { width: 90%; height: 80%; }
+    TextBoxesDialog DataTable { height: 1fr; }
+    TextBoxesDialog #preview { height: auto; max-height: 10; margin-top: 1; padding: 0 1;
+                               border: round $panel-lighten-2; }
+    TextBoxesDialog #search { width: 1fr; display: none; margin-bottom: 1; }
+    TextBoxesDialog #search.shown { display: block; }
+    """
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("g", "goto", "Go to", show=False),
+        Binding("slash", "search", "Search", show=False),
+    ]
+
+    def __init__(self, app_ref):
+        super().__init__()
+        self._app = app_ref
+        self._items = []  # [(sheet, Shape)]
+
+    def compose(self) -> ComposeResult:
+        from textual.widgets import DataTable
+
+        with Vertical(id="dialog"):
+            yield Label("Text boxes", classes="title")
+            yield Input(placeholder="Search sheet, name and text (Enter: back to the list, Esc: clear)", id="search")
+            yield DataTable(cursor_type="row", zebra_stripes=True, id="table")
+            yield Static("", id="preview")
+            yield Static("", classes="msg", id="msg")
+            with Horizontal(classes="buttons"):
+                yield Button("Go to (g)", id="goto")
+                yield Button("Close", variant="primary", id="close")
+
+    def on_mount(self):
+        from textual.widgets import DataTable
+
+        table = self.query_one("#table", DataTable)
+        table.add_columns("Sheet", "Cell", "Name", "Text")
+        self.reload(initial=True)
+        table.focus()
+
+    def _everything(self):
+        return [(s, sh) for s in self._app.book.sheets for sh in s.shapes]
+
+    def reload(self, initial: bool = False):
+        from rich.text import Text
+        from textual.widgets import DataTable
+
+        from ..model.refs import addr
+
+        table = self.query_one("#table", DataTable)
+        everything = self._everything()
+        q = self.query_one("#search", Input).value.strip().lower()
+        self._items = [(s, sh) for s, sh in everything
+                       if not q or q in s.name.lower() or q in sh.name.lower() or q in sh.text.lower()]
+        table.clear()
+        for i, (s, sh) in enumerate(self._items):
+            first = sh.text.split("\n", 1)[0]
+            if len(first) > 60 or "\n" in sh.text:
+                first = first[:59] + "…"
+            table.add_row(Text(s.name), addr(sh.r1, sh.c1), Text(sh.name), Text(first), key=str(i))
+        total = len(everything)
+        msg = self.query_one("#msg", Static)
+        if not total:
+            msg.update("This file has no text boxes.")
+        else:
+            count = f"{len(self._items)} of {total} match" if q else f"{total} text box{'es' if total != 1 else ''}"
+            msg.update(count + " · read only: tse shows them but doesn't save them back")
+        if initial and self._items:
+            g = self._app.grid
+            here = g.sheet
+            r, c = g.active
+            mine = [i for i, (s, _) in enumerate(self._items) if s is here]
+            after = [i for i in mine if (self._items[i][1].r1, self._items[i][1].c1) >= (r, c)]
+            pick = after[0] if after else (mine[0] if mine else 0)
+            table.move_cursor(row=pick)
+        self._show_preview()
+
+    def _current(self):
+        from textual.widgets import DataTable
+
+        table = self.query_one("#table", DataTable)
+        if not self._items or table.cursor_row is None or table.cursor_row >= len(self._items):
+            return None
+        return self._items[table.cursor_row]
+
+    def _show_preview(self):
+        from rich.text import Text
+
+        cur = self._current()
+        preview = self.query_one("#preview", Static)
+        preview.update(Text(cur[1].text) if cur is not None else "")
+        preview.display = cur is not None
+
+    def on_data_table_row_highlighted(self, event):
+        self._show_preview()
+
+    def on_data_table_row_selected(self, event):
+        self.action_goto()
+
+    def action_search(self):
+        search = self.query_one("#search", Input)
+        search.add_class("shown")
+        search.focus()
+        search.cursor_position = len(search.value)
+
+    @on(Input.Changed, "#search")
+    def _search_changed(self):
+        self.reload()
+
+    @on(Input.Submitted, "#search")
+    def _search_done(self):
+        from textual.widgets import DataTable
+
+        search = self.query_one("#search", Input)
+        if not search.value:
+            search.remove_class("shown")
+        self.query_one("#table", DataTable).focus()
+
+    def on_key(self, event: events.Key):
+        # Up/Down in the search box move through the matches.
+        from textual.widgets import DataTable
+
+        if self.focused is self.query_one("#search", Input) and event.key in ("up", "down"):
+            event.stop()
+            table = self.query_one("#table", DataTable)
+            table.action_cursor_up() if event.key == "up" else table.action_cursor_down()
+
+    @on(Button.Pressed, "#goto")
+    def action_goto(self):
+        cur = self._current()
+        if cur is not None:
+            self.dismiss(None)
+            self._app.goto_shape(*cur)
+
+    @on(Button.Pressed, "#close")
+    def action_close(self):
+        from textual.widgets import DataTable
+
+        search = self.query_one("#search", Input)
+        if self.focused is search:
+            search.remove_class("shown")
+            self.query_one("#table", DataTable).focus()
+            if search.value:
+                search.value = ""
             return
         self.dismiss(None)

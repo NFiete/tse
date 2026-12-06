@@ -935,8 +935,28 @@ class Grid(Widget, can_focus=True):
         if used < width:
             strip = Strip(segs + [Segment(" " * (width - used), self._style(None, p.bg))])
         strip = strip.crop(0, width)
+        if self.sheet.shape_anchors:
+            strip = self._shape_marks(strip, L, r)
         if frozen_last:
             strip = Strip([Segment(s.text, s.style + Style(underline=True)) if s.style else s for s in strip])
+        return strip
+
+    def _shape_marks(self, strip: Strip, L: Layout, r: int) -> Strip:
+        """Mark the right border of cells in row r that have a text box anchored to them."""
+        anchors = self.sheet.shape_anchors
+        xs = [x + w - 1 for c, x, w in L.cols if (r, c) in anchors]
+        if not xs:
+            return strip
+        color = Style(color="#" + self.palette.shape_fg)
+        for gx in xs:
+            if gx >= strip.cell_length:
+                continue
+            before, mid, after = strip.divide([gx, gx + 1, strip.cell_length])
+            segs = list(mid)
+            if len(segs) != 1 or segs[0].text not in ("│", "┃"):
+                continue  # covered by text overflowing from the left: leave the text alone
+            mark = Segment("◥", (segs[0].style or Style()) + color)
+            strip = Strip([*before, mark, *after], strip.cell_length)
         return strip
 
     def _outline_styles(self) -> tuple[Style, Style, Style]:

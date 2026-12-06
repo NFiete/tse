@@ -21,10 +21,11 @@ from ..formula.parser import REFT, SREFT, FormulaSyntaxError, Unsupported, token
 from ..formula.registry import wildcard_regex
 from .. import settings
 from ..io import xlsx
-from ..model import names, outline, structure, tables
+from ..model import names, outline, shapes, structure, tables
 from ..model.refs import MAX_COL, MAX_ROW, Rect, addr, col_letter, quote_sheet
 from .dialogs import (
     ChoiceDialog, FindDialog, HelpScreen, InputDialog, NameEditDialog, NameManagerDialog, TableDialog,
+    TextBoxesDialog,
 )
 from . import keymap, pipe
 from .grid import Grid
@@ -112,6 +113,7 @@ class TermSEApp(App):
         Binding("ctrl+pagedown", "sheet(1)", show=False),
         Binding("f9", "recalc", show=False),
         Binding("ctrl+f3", "name_manager", "Names", show=False),
+        Binding("alt+f10", "text_boxes", "Text boxes", show=False),
         Binding("ctrl+t", "table", "Table", show=False),
         Binding("alt+equals_sign,alt+plus,ctrl+plus,ctrl+equals_sign", "insert", "Insert", show=False),
         Binding("alt+minus,ctrl+minus", "delete", "Delete", show=False),
@@ -332,6 +334,11 @@ class TermSEApp(App):
                 msg = "Note: " + cell.comment.text.replace("\n", " ")[:200]
             elif cell is not None and cell.hyperlink is not None:
                 msg = "Link: " + (cell.hyperlink.target or cell.hyperlink.location or "")
+            elif (r, c) in sheet.shape_anchors:
+                boxes = shapes.at(sheet, r, c)
+                text = " | ".join(b.text.replace("\n", " / ") for b in boxes)
+                msg = ("Text box: " if len(boxes) == 1 else f"{len(boxes)} text boxes: ") + text[:200] + \
+                      "  (Alt+F10: all text boxes)"
             else:
                 hit = tables.table_at(self.book, sheet, r, c)
                 if hit is not None:
@@ -1556,6 +1563,24 @@ class TermSEApp(App):
             return
         self.push_screen(NameManagerDialog(self))
 
+    # ------------------------------------------------------------------ text boxes (read-only)
+
+    def action_text_boxes(self):
+        if self.editing is not None or self.book is None:
+            return
+        self.push_screen(TextBoxesDialog(self))
+
+    def goto_shape(self, sheet, shape):
+        """Show sheet (unhiding it if needed) with the cursor on shape's anchor cell."""
+        if sheet.ws.sheet_state != "visible":
+            sheet.ws.sheet_state = "visible"
+            self.book.modified = True
+        g = self.grid
+        if sheet is not g.sheet:
+            g.show_sheet(sheet)
+        self._select(Rect(shape.r1, shape.c1, shape.r1, shape.c1))
+        self.after_change(layout=True)
+
     def action_define_name(self):
         if self.editing is not None or self.book is None:
             return
@@ -2382,6 +2407,8 @@ class TermSEApp(App):
         yield C("Unhide all sheets", "Show hidden sheets", self.unhide_sheets)
         yield C("Recalculate all", "Recompute every formula (F9)", self.action_recalc)
         yield C("Name manager…", "List, create, edit and delete named ranges (Ctrl+F3)", self.action_name_manager)
+        yield C("Text boxes…", "List the text boxes in this file and show their text (Alt+F10)",
+                self.action_text_boxes)
         yield C("Define name…", "Name the current selection (or type a name in the address box)",
                 self.action_define_name)
         yield C("Fit named range to data", "Grow or shrink the named range at the cursor (or one you pick) "

@@ -9,7 +9,7 @@ from openpyxl.worksheet.dimensions import ColumnDimension
 from openpyxl.worksheet.formula import ArrayFormula
 
 from ..formula.parser import RefInfo, to_display, to_storage, transform_refs, transform_refs_tokens
-from . import tables
+from . import shapes, tables
 from .refs import MAX_COL, MAX_ROW, Rect, col_index, col_letter, quote_sheet
 from .gcutil import paused_gc
 from .undo import UndoEntry
@@ -583,6 +583,7 @@ def _apply_inner(book, sheet, axis: str, idx: int, n: int, table_fill: bool = Tr
         _copy_formats(sheet, axis, idx - 1, idx, n)
     _shift_merged(sheet, axis, idx, n)
     _shift_misc(sheet, axis, idx, n)
+    shapes.shift(sheet, axis, idx, n)
     _shift_sheet_settings(book, sheet, axis, f)
     new_formulas = tables.shift(book, sheet, axis, idx, n, fill=table_fill)
     changed_post = _reindex(book, sheet, axis, idx, n, changed_pre, names_changed)
@@ -638,6 +639,7 @@ def delete(book, sheet, axis: str, idx: int, n: int = 1, record: bool = True):
         tables.check_delete(book, sheet, axis, idx, n)
     old_tables = tables.snapshot(sheet)
     old_merged = [mr.coord for mr in sheet.ws.merged_cells.ranges]
+    old_shapes = list(sheet.shapes)
     old_settings = _settings_state(book) if record else None
     ai = 0 if axis == "row" else 1
     old_cached = {rc: v for rc, v in sheet.cached.items() if idx <= rc[ai] < idx + n} if record else None
@@ -652,6 +654,7 @@ def delete(book, sheet, axis: str, idx: int, n: int = 1, record: bool = True):
 
         insert(book, sheet, axis, idx, n, record=False, table_fill=False, copy_formats=False)
         tables.restore(book, sheet, old_tables)
+        shapes.set_shapes(sheet, old_shapes)
         _restore_settings(book, old_settings)
         ws = sheet.ws
         restored = set()

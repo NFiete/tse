@@ -83,6 +83,8 @@ class Sheet:
         self._colo: dict[int, tuple] = {}  # col -> (outline level, collapsed flag), outlined columns only
         self.outline_gen = 0  # bumped whenever row/column dimensions may have changed
         self._row_outline_cache = None
+        self.shapes: list = []  # model.shapes.Shape, read-only text boxes from the file
+        self.shape_anchors: dict = {}  # (r1, c1) -> [Shape]
         self.recompute_bounds()
 
     @property

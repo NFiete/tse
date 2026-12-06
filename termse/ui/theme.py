@@ -22,6 +22,7 @@ class Palette:
     copy_fg: str
     stale_fg: str
     spill_fg: str  # outline of the spilled range around the cursor
+    shape_fg: str  # marker on a cell that has a text box anchored to it
     ref_colors: tuple[str, ...]
 
 
@@ -31,6 +32,7 @@ DARK = Palette(
     header_bg="262930", header_fg="8B909A", header_sel_bg="3A4150", header_sel_fg="FFFFFF",
     sel_bg="27405F", cursor_bg="3B7DD8", cursor_fg="FFFFFF",
     edit_bg="3D3720", edit_fg="FFFFFF", copy_fg="7EE787", stale_fg="D7A35A", spill_fg="4F8CFF",
+    shape_fg="C586C0",
     ref_colors=("4F8CFF", "E5534B", "8E6CEF", "3FB950", "D29922", "DB61A2", "39C5CF"),
 )
 
@@ -40,5 +42,6 @@ LIGHT = Palette(
     header_bg="F2F2F2", header_fg="555555", header_sel_bg="D2E3FC", header_sel_fg="0B3D91",
     sel_bg="D6E6FB", cursor_bg="8AB4F8", cursor_fg="000000",
     edit_bg="FFF4CC", edit_fg="000000", copy_fg="1A7F37", stale_fg="9A6700", spill_fg="1F6FEB",
+    shape_fg="8250DF",
     ref_colors=("1F6FEB", "CF222E", "8250DF", "1A7F37", "9A6700", "BF3989", "0A7480"),
 )
