@@ -17,7 +17,7 @@ from contextlib import contextmanager
 
 from textual import events
 
-from ..model import structure
+from ..model import audit, structure
 from ..model.refs import MAX_COL, MAX_ROW, Rect, addr
 from . import keymap
 
@@ -33,7 +33,12 @@ _MOTIONS = set(_STEPS) | set(_JUMPS) | {
     "0", "^", "home", "$", "|", "G", "gg", "H", "M", "L",
     "ctrl+f", "pagedown", "ctrl+b", "pageup", "ctrl+d", "ctrl+u", "ctrl+e", "ctrl+y",
 }
-_PREFIXES = set("gzdycZm'`")
+_PREFIXES = set("gzdycZm'`[]")
+
+
+def _abbr(cmd: str, short: str, full: str) -> bool:
+    """Whether cmd is full abbreviated to at least short, as Vim accepts (:cn, :cne, :cnext)."""
+    return full.startswith(cmd) and len(cmd) >= len(short)
 
 
 class ViKeys:
@@ -183,6 +188,39 @@ class ViKeys:
     def g(self):
         return self.app.grid
 
+    def _quickfix(self, cmd: str, arg: str, bang: bool) -> bool:
+        """The trace-list (quickfix) : commands. Returns False if cmd isn't one."""
+        app = self.app
+        count = int(arg) if arg.isdigit() else None
+        if _abbr(cmd, "prec", "precedents") or _abbr(cmd, "dep", "dependents"):
+            self.exit_visual(collapse=False)
+            app.action_trace(audit.PRECEDENTS if cmd.startswith("p") else audit.DEPENDENTS, all_levels=bang)
+        elif _abbr(cmd, "cn", "cnext"):
+            app.action_qf_step(1, count or 1)
+        elif _abbr(cmd, "cp", "cprevious") or _abbr(cmd, "cN", "cNext"):
+            app.action_qf_step(-1, count or 1)
+        elif _abbr(cmd, "cfir", "cfirst") or _abbr(cmd, "cr", "crewind"):
+            app.qf_jump(count - 1 if count else 0)
+        elif _abbr(cmd, "cla", "clast"):
+            t = app.tracing
+            app.qf_jump(count - 1 if count else (len(t.entries) - 1 if t is not None else 0))
+        elif cmd == "cc":
+            app.qf_jump(count - 1 if count else max(0, app.qf_index))
+        elif _abbr(cmd, "cope", "copen"):
+            app.qf_open()
+        elif _abbr(cmd, "ccl", "cclose"):
+            app.qf_close()
+        elif _abbr(cmd, "cw", "cwindow"):
+            if app.tracing is not None and app.tracing.entries:
+                app.qf_open()
+            else:
+                app.qf_close()
+        else:
+            return False
+        if self.visual:
+            self.exit_visual(collapse=False)
+        return True
+
     def _single(self, tok: str, n: int, has: bool) -> bool:
         app = self.app
         g = self.g
@@ -279,6 +317,17 @@ class ViKeys:
                 self.visual = None
                 app.undo_jump(node, announce=True)
                 g.set_cursor(*g.active)
+        elif cmd in ("gd", "gr", "gD", "gR"):
+            self.exit_visual(collapse=False)
+            app.action_trace(audit.PRECEDENTS if cmd in ("gd", "gD") else audit.DEPENDENTS,
+                             all_levels=cmd in ("gD", "gR"))
+        elif cmd in ("]q", "[q"):
+            self.exit_visual(collapse=False)
+            app.action_qf_step(1 if cmd == "]q" else -1, n)
+        elif cmd in ("[Q", "]Q"):
+            self.exit_visual(collapse=False)
+            t = app.tracing
+            app.qf_jump(0 if cmd == "[Q" or t is None else len(t.entries) - 1)
         elif cmd in ("zz", "zt", "zb"):
             self.scroll_to_cursor(cmd)
         elif cmd in ("zc", "zo"):
@@ -680,7 +729,11 @@ class ViKeys:
             else:
                 self.command_prompt("pipe ")
         elif cmd in ("noh", "nohlsearch"):
+            if app.tracing is not None:
+                app.clear_trace(quiet=True)
             app.set_message("")
+        elif self._quickfix(cmd, arg, bang):
+            pass
         else:
             target = app._resolve_goto(text)
             if target is None:

@@ -49,6 +49,28 @@ def _blend(a: str, b: str, t: float) -> str:
     return f"{round(ar + (br - ar) * t):02X}{round(ag + (bg - ag) * t):02X}{round(ab + (bb - ab) * t):02X}"
 
 
+class AuditMarks:
+    """Grid highlighting for a precedents/dependents trace (model/audit.py): one color per level."""
+
+    def __init__(self, trace, colors: tuple[str, ...]):
+        self.trace = trace
+        self.origin = (trace.sheet, trace.rect)
+        self.cells: dict[tuple, str] = {}  # (sheet, r, c) -> color, for one-cell entries
+        self.ranges: dict[object, list] = {}  # sheet -> [(Rect, color)], lowest level first
+        self.current = None  # (sheet, Rect) of the entry last jumped to
+        for e in trace.entries:
+            color = colors[(e.level - 1) % len(colors)]
+            rect = e.rect
+            if rect.r1 == rect.r2 and rect.c1 == rect.c2:
+                self.cells.setdefault((e.sheet, rect.r1, rect.c1), color)
+            else:
+                self.ranges.setdefault(e.sheet, []).append((rect, color))
+
+    def row_ranges(self, sheet, r: int) -> list:
+        """[(Rect, color)] of range entries on sheet that cross row r."""
+        return [x for x in self.ranges.get(sheet, ()) if x[0].r1 <= r <= x[0].r2]
+
+
 def _fit(text: str, width: int, align: str) -> str:
     if width <= 0:
         return ""
@@ -116,6 +138,8 @@ class Grid(Widget, can_focus=True):
         self.edit_cell = None  # (sheet, r, c) being edited
         self.edit_text = ""
         self.ref_highlights: list = []  # [(sheet, Rect, color)]
+        self.audit: AuditMarks | None = None  # traced precedents/dependents
+        self._audit_row: list = []  # audit range entries crossing the row being rendered
         self._spill_hl = None  # spilled range around the cursor, set per rendered line
         self.clip_rect = None  # (sheet, Rect)
         self._styles: dict = {}
@@ -169,6 +193,15 @@ class Grid(Widget, can_focus=True):
     def set_palette(self, palette: Palette):
         self.palette = palette
         self._styles.clear()
+        if self.audit is not None:
+            self.set_audit(self.audit.trace, self.audit.current)
+        self.refresh()
+
+    def set_audit(self, trace, current=None):
+        """Highlight a trace's entries (None clears). current: (sheet, Rect) drawn more strongly."""
+        self.audit = AuditMarks(trace, self.palette.ref_colors) if trace is not None else None
+        if self.audit is not None:
+            self.audit.current = current
         self.refresh()
 
     def invalidate(self):
@@ -791,7 +824,9 @@ class Grid(Widget, can_focus=True):
         return sp.rect(anchor) if anchor is not None else None
 
     def _cell_state(self, r: int, c: int, sel: Rect):
-        """-> (is_cursor, is_selected, ref_color, in_clip, in_spill)"""
+        """-> (is_cursor, is_selected, ref_color, in_clip, in_spill, audit)
+
+        audit is None or (color, is_current_entry, is_origin) for a traced cell."""
         is_cursor = (r, c) == self.active
         is_sel = sel.contains(r, c) and (sel.rows * sel.cols > 1)
         ref = None
@@ -802,17 +837,39 @@ class Grid(Widget, can_focus=True):
         clip = self.clip_rect is not None and self.clip_rect[0] is self.sheet and self.clip_rect[1].contains(r, c)
         sp = self._spill_hl
         spill = sp is not None and sp[0] <= r <= sp[2] and sp[1] <= c <= sp[3]
-        return is_cursor, is_sel, ref, clip, spill
+        aud = None
+        a = self.audit
+        if a is not None:
+            sheet = self.sheet
+            color = a.cells.get((sheet, r, c))
+            if color is None:
+                for rect, col in self._audit_row:
+                    if rect.c1 <= c <= rect.c2:
+                        color = col
+                        break
+            origin = a.origin[0] is sheet and a.origin[1].contains(r, c)
+            if color is not None or origin:
+                cur = a.current
+                aud = (color, cur is not None and cur[0] is sheet and cur[1].contains(r, c), origin)
+        return is_cursor, is_sel, ref, clip, spill, aud
 
     def _piece_styles(self, look, fmt_color, state, editing) -> tuple[Style, Style]:
         """Styles for the content and the gutter of one cell."""
         p = self.palette
-        is_cursor, is_sel, ref, clip, spill = state
+        is_cursor, is_sel, ref, clip, spill, aud = state
         fg, bg = self._base_colors(look, fmt_color)
         gbg = bg
+        bold, underline = look.bold, look.underline or clip
         if ref:
             bg = _blend(bg, ref, 0.35)
             gbg = bg
+        elif aud is not None:
+            color, current, origin = aud
+            if color is not None:
+                bg = _blend(bg, color, 0.6 if current else 0.3)
+                gbg = bg
+            if origin:
+                bold = underline = True
         if is_sel:
             bg = _blend(bg, p.sel_bg, 0.75 if look.bg is None else 0.45)
             gbg = bg
@@ -821,7 +878,7 @@ class Grid(Widget, can_focus=True):
         elif is_cursor:
             bg = p.cursor_bg
             fg = p.cursor_fg
-        content = self._style(fg, bg, look.bold, look.italic, look.underline or clip, look.strike)
+        content = self._style(fg, bg, bold, look.italic, underline, look.strike)
         gutter_fg = p.copy_fg if clip else p.spill_fg if spill else p.grid
         gutter = self._style(gutter_fg, gbg)
         return content, gutter
@@ -842,6 +899,7 @@ class Grid(Widget, can_focus=True):
         if idx >= len(L.rows):
             return Strip([Segment(" " * width, self._style(None, p.bg))], width)
         r = L.rows[idx]
+        self._audit_row = self.audit.row_ranges(self.sheet, r) if self.audit is not None else []
         segs: list[Segment] = self._row_gutter(L, r) if L.ro_w else []
         row_sel = sel.r1 <= r <= sel.r2
         hstyle = self._style(p.header_sel_fg if row_sel else p.header_fg, p.header_sel_bg if row_sel else p.header_bg,

@@ -310,6 +310,15 @@ HELP_TEXT = """\
   Alt+F10                       text boxes in the file (read only): list, full text, go to;
                                 cells with one have ◥ on their border and show it in the status bar
 
+[b]Tracing formulas[/b]
+  Alt+P / Alt+D                 trace precedents (cells the selection's formulas use) /
+                                dependents (formulas that use the selection); press again for
+                                the next level, each level in its own color
+  Alt+Shift+P / Alt+Shift+D     trace every level at once
+  F8 / Shift+F8                 go to the next / previous traced cell
+  Alt+Q                         the trace list below the grid (Enter goes to an entry, q closes)
+  Esc                           clear the trace
+
 [b]Files[/b]
   Ctrl+S / F12                  save / save as  (.xlsx, .xlsm, .csv)
   Ctrl+O / Ctrl+N               open / new
@@ -351,6 +360,10 @@ VI_HELP_TEXT = """\
   gt gT  (3gt)                  next / previous sheet (sheet 3)
   zc zo / zM zR                 collapse / expand the group at the cursor / all groups
   ma  'a                        set mark a / jump to it
+  gd gr  /  gD gR               trace precedents / dependents (again: next level) / all levels;
+                                also :prec\\[!] :dep\\[!]  (Esc or :noh clears)
+  ]q \\[q  (3]q)  \\[Q ]Q           next / previous / first / last traced cell
+  :cn :cp :cfirst :clast :cc N  the same as commands;  :copen :cclose :cwindow the list
   :w \\[file]  :q  :wq  :x  :q!   save, quit (ZZ = :x, ZQ = :q!);  :e file, :sav file
   :B12  :Sheet2!A1  :Rate       go to a cell, range or name;  :sort  :sort! sort the selection
   :pipe cmd  (or !)             pipe the selection, or the file path, to a shell command;

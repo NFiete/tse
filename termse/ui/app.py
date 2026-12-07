@@ -21,13 +21,14 @@ from ..formula.parser import REFT, SREFT, FormulaSyntaxError, Unsupported, token
 from ..formula.registry import wildcard_regex
 from .. import settings
 from ..io import xlsx
-from ..model import names, outline, shapes, structure, tables
+from ..model import audit, names, outline, shapes, structure, tables
 from ..model.refs import MAX_COL, MAX_ROW, Rect, addr, col_letter, quote_sheet
 from .dialogs import (
     ChoiceDialog, FindDialog, HelpScreen, InputDialog, NameEditDialog, NameManagerDialog, TableDialog,
     TextBoxesDialog,
 )
 from . import keymap, pipe
+from .quickfix import QuickfixPane
 from .grid import Grid
 from .theme import DARK, LIGHT
 from .vi import ViKeys
@@ -115,6 +116,13 @@ class TermSEApp(App):
         Binding("ctrl+f3", "name_manager", "Names", show=False),
         Binding("alt+f10", "text_boxes", "Text boxes", show=False),
         Binding("ctrl+t", "table", "Table", show=False),
+        Binding("alt+p", "trace('precedents')", "Precedents", show=False),
+        Binding("alt+d", "trace('dependents')", "Dependents", show=False),
+        Binding("alt+shift+p", "trace('precedents', True)", show=False),
+        Binding("alt+shift+d", "trace('dependents', True)", show=False),
+        Binding("f8", "qf_step(1)", show=False),
+        Binding("shift+f8", "qf_step(-1)", show=False),
+        Binding("alt+q", "qf_toggle", show=False),
         Binding("alt+equals_sign,alt+plus,ctrl+plus,ctrl+equals_sign", "insert", "Insert", show=False),
         Binding("alt+minus,ctrl+minus", "delete", "Delete", show=False),
         Binding("alt+left", "col_width(-1)", show=False),
@@ -150,6 +158,8 @@ class TermSEApp(App):
         self.message = ""
         self.ack_warnings: set = set()
         self._find_state = None
+        self.tracing: audit.Trace | None = None  # traced precedents/dependents (the trace list)
+        self.qf_index = -1  # trace entry last jumped to
 
     # ------------------------------------------------------------------ layout
 
@@ -159,6 +169,7 @@ class TermSEApp(App):
             yield Static("fx", id="fx")
             yield FormulaInput(id="formula", highlighter=FormulaHighlighter(self), select_on_focus=False)
         yield Grid(id="grid")
+        yield QuickfixPane(id="quickfix")
         yield SheetTabs(id="tabs")
         yield StatusBar(id="status")
         yield Footer(compact=True, show_command_palette=True)
@@ -227,6 +238,10 @@ class TermSEApp(App):
         self.book = book
         self.clip = None
         self.grid.clip_rect = None
+        self.tracing = None
+        self.qf_index = -1
+        self.grid.audit = None
+        self.qf.set_trace(None, None)
         self.grid.set_book(book, sheet)
         self.query_one("#tabs", SheetTabs).refresh()
         self.grid.focus()
@@ -741,6 +756,9 @@ class TermSEApp(App):
             self.clip = None
             self.grid.clip_rect = None
             self.grid.refresh()
+        elif self.tracing is not None:
+            self.clear_trace()
+            return
         self.set_message("")
 
     # ------------------------------------------------------------------ actions: editing
@@ -1562,6 +1580,143 @@ class TermSEApp(App):
         if self.editing is not None or self.book is None:
             return
         self.push_screen(NameManagerDialog(self))
+
+    # ------------------------------------------------------------------ tracing precedents/dependents
+
+    @property
+    def qf(self) -> QuickfixPane:
+        return self.query_one("#quickfix", QuickfixPane)
+
+    def _qf_keys(self, what: str) -> str:
+        if what == "next":
+            return "]q / :cn" if self.vi is not None else "F8"
+        if what == "list":
+            return ":copen" if self.vi is not None else "Alt+Q"
+        return ("gd" if what == audit.PRECEDENTS else "gr") if self.vi is not None else (
+            "Alt+P" if what == audit.PRECEDENTS else "Alt+D")
+
+    def action_trace(self, kind: str, all_levels: bool = False):
+        """Trace the selection's precedents or dependents. Tracing the same selection again adds
+        the next level; all_levels traces every level at once."""
+        if self.editing is not None or not self._need_grid():
+            return
+        g = self.grid
+        sheet = g.sheet
+        rect = self.book.clip(sheet, g.selection)
+        where = rect.a1()
+        t = self.tracing
+        if t is not None and not all_levels and t.book is self.book and t.same_origin(kind, sheet, rect):
+            n = t.extend()
+            if not n:
+                note = f" ({'; '.join(t.notes)})" if t.notes else ""
+                self.set_message(f"No more {kind} of {where}{note}")
+                return
+            msg = f"{kind.capitalize()} of {where}: level {len(t.levels)} added ({n:,})"
+        else:
+            t = audit.Trace(self.book, kind, sheet, rect)
+            if kind == audit.PRECEDENTS and not t.origin_keys:
+                self.set_message(f"{where} has no formula" if rect.rows * rect.cols == 1
+                                 else f"No formulas in {where}")
+                return
+            n = t.extend_all() if all_levels else t.extend()
+            if not n:
+                note = f" ({'; '.join(t.notes)})" if t.notes else ""
+                self.set_message(f"No {kind} of {where}{note}")
+                return
+            self.tracing = t
+            self.qf_index = -1
+            lv = len(t.levels)
+            msg = f"{kind.capitalize()} of {where}: {n:,}" + (f" in {lv} levels" if lv > 1 else "")
+        msg += f" — {self._qf_keys('next')}: next, {self._qf_keys(kind)} again: next level, " \
+               f"{self._qf_keys('list')}: list"
+        if t.notes:
+            msg += f" ({'; '.join(t.notes)})"
+        g.set_audit(t, g.audit.current if g.audit is not None and g.audit.trace is t else None)
+        if self.qf.shown:
+            self.qf.set_trace(t, self.qf_index if self.qf_index >= 0 else None)
+        self.set_message(msg)
+
+    def qf_jump(self, i: int, focus_grid: bool = False) -> bool:
+        """Go to entry i (0-based) of the trace list."""
+        t = self.tracing
+        if t is None or not t.entries:
+            self.set_message(f"No trace ({self._qf_keys(audit.PRECEDENTS)}: trace precedents, "
+                             f"{self._qf_keys(audit.DEPENDENTS)}: dependents)")
+            return False
+        i = max(0, min(i, len(t.entries) - 1))
+        e = t.entries[i]
+        self.qf_index = i
+        self.qf.select(i)
+        g = self.grid
+        if focus_grid:
+            g.focus()
+        label = e.label(t.sheet)
+        if e.sheet not in self.book.sheets:
+            self.set_message(f"{label}: that sheet was deleted")
+            return False
+        if self.editing is not None:
+            return False
+        if e.sheet.ws.sheet_state != "visible":
+            e.sheet.ws.sheet_state = "visible"
+            self.book.modified = True
+        if self.vi is not None:
+            self.vi.visual = None
+        if e.sheet is not g.sheet:
+            g.show_sheet(e.sheet)
+        self._select(e.rect)
+        if g.audit is not None:
+            g.audit.current = (e.sheet, e.rect)
+        self.after_change(layout=True)
+        kind = "Precedent" if t.kind == audit.PRECEDENTS else "Dependent"
+        self.set_message(f"{kind} {i + 1} of {len(t.entries):,} (level {e.level}): {label}")
+        return True
+
+    def action_qf_step(self, d: int, n: int = 1):
+        """Next (d=1) or previous (d=-1) trace entry, n times. Stops at the ends, like :cnext."""
+        t = self.tracing
+        if t is None or not t.entries:
+            self.qf_jump(0)
+            return
+        last = len(t.entries) - 1
+        if self.qf_index < 0:
+            i = n - 1 if d > 0 else last - (n - 1)
+        else:
+            i = self.qf_index + d * n
+        if (d > 0 and self.qf_index >= last) or (d < 0 and self.qf_index == 0):
+            self.set_message("Already at the last traced cell" if d > 0 else "Already at the first traced cell")
+            return
+        self.qf_jump(max(0, min(last, i)))
+
+    def qf_open(self, focus: bool = True):
+        pane = self.qf
+        pane.set_trace(self.tracing, self.qf_index if self.qf_index >= 0 else None)
+        pane.show(True)
+        if focus:
+            pane.options.focus()
+        g = self.grid
+        self.call_after_refresh(lambda: g.ensure_visible(*g.active))
+
+    def qf_close(self):
+        self.qf.show(False)
+        self.grid.focus()
+
+    def action_qf_toggle(self):
+        """Alt+Q: open the trace list, move into it, or close it if it's focused."""
+        pane = self.qf
+        if pane.shown and pane.options.has_focus:
+            self.qf_close()
+        else:
+            self.qf_open()
+
+    def clear_trace(self, quiet: bool = False):
+        self.tracing = None
+        self.qf_index = -1
+        self.grid.set_audit(None)
+        self.qf.set_trace(None, None)
+        if self.qf.shown:
+            self.qf_close()
+        if not quiet:
+            self.set_message("Trace cleared")
 
     # ------------------------------------------------------------------ text boxes (read-only)
 
@@ -2434,6 +2589,20 @@ class TermSEApp(App):
                     lambda: self.table_command("delete"))
         yield C("Undo history…", "Browse the undo tree and go back to any earlier state, including "
                 "edits that were undone and then replaced (Alt+Z)", self.action_undo_tree)
+        yield C("Trace precedents", "Highlight and list the cells the selection's formulas use; "
+                "again: the next level (Alt+P)", lambda: self.action_trace(audit.PRECEDENTS))
+        yield C("Trace dependents", "Highlight and list the formulas that use the selection; "
+                "again: the next level (Alt+D)", lambda: self.action_trace(audit.DEPENDENTS))
+        yield C("Trace all precedents", "Trace precedents through every level (Alt+Shift+P)",
+                lambda: self.action_trace(audit.PRECEDENTS, True))
+        yield C("Trace all dependents", "Trace dependents through every level (Alt+Shift+D)",
+                lambda: self.action_trace(audit.DEPENDENTS, True))
+        yield C("Next traced cell", "Go to the next entry of the trace list (F8)", lambda: self.action_qf_step(1))
+        yield C("Previous traced cell", "Go to the previous entry of the trace list (Shift+F8)",
+                lambda: self.action_qf_step(-1))
+        yield C("Show trace list", "Open the list of traced cells below the grid (Alt+Q)", self.qf_open)
+        yield C("Hide trace list", "Close the list of traced cells (the highlighting stays)", self.qf_close)
+        yield C("Clear trace", "Remove the trace highlighting and list (Esc)", self.clear_trace)
         yield C("Go to…", "Jump to a cell, range or name (Ctrl+G)", self.action_goto)
         yield C("Find…", "Find text (Ctrl+F)", self.action_find)
         yield C("Replace…", "Find and replace (Ctrl+H)", self.action_replace)
