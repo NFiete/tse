@@ -294,6 +294,8 @@ HELP_TEXT = """\
   Alt+Z                         undo history: every earlier state as a tree, including edits
                                 undone and then replaced; ↑↓ previews a state, Enter keeps it
   Ctrl+B  Ctrl+I  Ctrl+U        bold, italic, underline  (Alt+B / Alt+I / Alt+U too)
+  Alt+F / Alt+Shift+F           cycle number format: dollars, thousands, millions
+                                ("format_cycle" in settings.json changes the list)
   Alt+=  /  Alt+-               insert / delete rows or columns
   Alt+Left / Alt+Right          narrower / wider column
   Alt+Shift+Right / Left        group / ungroup rows or columns

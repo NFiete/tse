@@ -55,6 +55,9 @@ NUMBER_FORMATS = [
     ("Text (@)", "@"),
 ]
 
+# Alt+F cycles the selection through these; "format_cycle" in settings.json replaces the list.
+FORMAT_CYCLE = ["#,##0", "#,##0,", "#,##0,,"]  # dollars, thousands, millions
+
 COLORS = {
     "none": None, "black": "000000", "white": "FFFFFF", "red": "FF0000", "green": "00B050",
     "blue": "0070C0", "yellow": "FFFF00", "orange": "FFC000", "purple": "7030A0", "gray": "808080",
@@ -131,6 +134,8 @@ class TermSEApp(App):
         Binding("alt+shift+left", "ungroup", show=False),
         Binding("alt+shift+up", "outline(True)", show=False),
         Binding("alt+shift+down", "outline(False)", show=False),
+        Binding("alt+f", "cycle_format(1)", show=False),
+        Binding("alt+shift+f", "cycle_format(-1)", show=False),
         Binding("escape", "escape", show=False),
         Binding("ctrl+q", "quit_app", "Quit", priority=True),
         # Emacs/vi-style movement in the command palette and list menus; check_action turns these
@@ -1160,6 +1165,24 @@ class TermSEApp(App):
     def apply_number_format(self, fmt: str):
         g = self.grid
         self.book.set_number_format(g.sheet, g.selection, fmt)
+        self.after_change()
+
+    def format_cycle(self) -> list[str]:
+        """The format codes Alt+F cycles through: settings "format_cycle", else FORMAT_CYCLE."""
+        spec = settings.load().get("format_cycle")
+        codes = [c for c in spec if isinstance(c, str)] if isinstance(spec, list) else []
+        return codes or FORMAT_CYCLE
+
+    def action_cycle_format(self, d: int = 1):
+        """Apply the next (d=1) or previous (d=-1) format of the cycle after the active cell's."""
+        g = self.grid
+        codes = self.format_cycle()
+        cur = g.sheet.number_format(*g.active)
+        if cur in codes:
+            i = (codes.index(cur) + d) % len(codes)
+        else:
+            i = 0 if d > 0 else len(codes) - 1
+        self.book.set_number_format(g.sheet, g.selection, codes[i])
         self.after_change()
 
     def change_decimals(self, delta: int):
@@ -2530,6 +2553,10 @@ class TermSEApp(App):
         yield C("Number format…", "Choose or type a number format", self.number_format_dialog)
         for name, fmt in NUMBER_FORMATS:
             yield C(f"Format as {name}", fmt, lambda f=fmt: self.apply_number_format(f))
+        yield C("Cycle number format", "Next format in the cycle: dollars, thousands, millions (Alt+F)",
+                lambda: self.action_cycle_format(1))
+        yield C("Cycle number format backward", "Previous format in the cycle (Alt+Shift+F)",
+                lambda: self.action_cycle_format(-1))
         yield C("Increase decimals", "Show one more decimal place", lambda: self.change_decimals(1))
         yield C("Decrease decimals", "Show one less decimal place", lambda: self.change_decimals(-1))
         yield C("Bold", "Toggle bold (Ctrl+B)", lambda: self.action_font("bold"))

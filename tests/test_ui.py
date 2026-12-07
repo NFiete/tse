@@ -593,3 +593,38 @@ async def test_dump_and_set_sizes(tmp_path):
         await pilot.pause(0.1)
     ws = openpyxl.load_workbook(path).active
     assert ws.row_dimensions[2].height == 60 and ws.column_dimensions["A"].width == 12
+
+
+@pytest.mark.asyncio
+async def test_cycle_number_format(tmp_path):
+    from termse import settings
+
+    app = TermSEApp(str(tmp_path / "new.xlsx"))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _ready(app, pilot)
+        await type_text(pilot, "654321")
+        await pilot.press("enter", "up")
+        fmt = lambda: app.grid.sheet.number_format(1, 1)
+        await pilot.press("alt+f")
+        assert fmt() == "#,##0"
+        assert "654,321" in screen_text(app)
+        await pilot.press("alt+f")
+        assert fmt() == "#,##0,"
+        assert " 654│" in screen_text(app)
+        await pilot.press("alt+f")
+        assert fmt() == "#,##0,,"
+        await pilot.press("alt+f")
+        assert fmt() == "#,##0"
+        await pilot.press("alt+shift+f")
+        assert fmt() == "#,##0,,"
+        await pilot.press("ctrl+z")
+        assert fmt() == "#,##0"
+        # a custom cycle from settings, re-read on each press
+        settings.update(format_cycle=['"$"#,##0.0,,"M"', "0%"])
+        await pilot.press("alt+f")
+        assert fmt() == '"$"#,##0.0,,"M"'
+        assert "$0.7M" in screen_text(app)
+        await pilot.press("alt+f")
+        assert fmt() == "0%"
+        await pilot.press("alt+f")
+        assert fmt() == '"$"#,##0.0,,"M"'
