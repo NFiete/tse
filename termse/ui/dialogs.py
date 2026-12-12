@@ -284,6 +284,9 @@ HELP_TEXT = """\
   F2  or double-click           edit the cell
   Enter / Tab                   confirm and move   (Esc cancels)
   arrows while typing =...      point at cells to insert references (Shift extends)
+  typing a name in a formula    lists matching functions, names and tables:
+                                ↑↓ (Ctrl+N / Ctrl+P) pick, Tab inserts, Esc closes the list;
+                                inside a function its arguments show, the current one bold
   F4                            cycle $ absolute / relative on the reference
   Ctrl+G while editing          continue in $EDITOR (a pane on the left; each save updates
                                 the formula bar, quitting returns, :cq keeps the old text)

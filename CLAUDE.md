@@ -25,7 +25,9 @@ python3 tests/fixtures/make_sample.py  # rebuild tests/fixtures/sample.xlsx
 
 `tests/test_libreoffice.py` cross-checks ~150 formulas against LibreOffice headless and is skipped
 when `soffice` isn't installed. When adding a function, adding a formula to its `FORMULAS` list is
-the best way to verify Excel-compatible semantics.
+the best way to verify Excel-compatible semantics. Every function also needs a line in
+`formula/signatures.py` (parameter names and a description for autocomplete and argument hints);
+`tests/test_complete.py` checks it against the registry's argument counts.
 
 ## Architecture
 
@@ -125,6 +127,9 @@ deliberate performance measure for large workbooks; keep it when touching those 
   every key to `ViKeys.handle` first; unclaimed keys fall through to the Excel bindings. The
   preference is stored by `termse/settings.py` (`$XDG_CONFIG_HOME/tse/settings.json`); tests
   point `XDG_CONFIG_HOME` at a temp dir (autouse fixture in `conftest.py`).
+- `completion.py` `CompletionPopup`: the autocomplete list / argument hint under the formula bar,
+  driven by `TermSEApp._update_completion` from `formula/complete.py` (`context`, `candidates`) and
+  `formula/signatures.py`.
 - `grid.py` `Grid`: virtualized line-by-line rendering (`render_line`), selection, frozen panes.
   When a sheet has outlines, `Layout.co_h` band lines sit above the column header and a
   `Layout.ro_w` gutter left of the row numbers, so screen y/x don't map 1:1 to the header/cells;

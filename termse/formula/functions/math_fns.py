@@ -86,7 +86,7 @@ def FLOOR(x, sig=1):
     return _ceil_floor(x, sig, False)
 
 
-@fn("CEILING.MATH", "CEILING.PRECISE", "ISO.CEILING")
+@fn("CEILING.MATH")
 def CEILING_MATH(x, sig=None, mode=None):
     x = to_number(x)
     sig = abs(to_number(sig)) if sig is not None else 1
@@ -99,7 +99,10 @@ def CEILING_MATH(x, sig=None, mode=None):
     return _num(q.quantize(Decimal(1), rounding=rounding) * _dec(sig))
 
 
-@fn("FLOOR.MATH", "FLOOR.PRECISE")
+fn("CEILING.PRECISE", "ISO.CEILING", max_args=2)(CEILING_MATH)
+
+
+@fn("FLOOR.MATH")
 def FLOOR_MATH(x, sig=None, mode=None):
     x = to_number(x)
     sig = abs(to_number(sig)) if sig is not None else 1
@@ -110,6 +113,9 @@ def FLOOR_MATH(x, sig=None, mode=None):
     if x < 0 and mode is not None and to_number(mode) != 0:
         rounding = ROUND_CEILING
     return _num(q.quantize(Decimal(1), rounding=rounding) * _dec(sig))
+
+
+fn("FLOOR.PRECISE", max_args=2)(FLOOR_MATH)
 
 
 @fn("EVEN")
@@ -261,7 +267,7 @@ for _name, _f in {
     "SIN": math.sin, "COS": math.cos, "TAN": math.tan, "ATAN": math.atan,
     "SINH": math.sinh, "COSH": math.cosh, "TANH": math.tanh, "DEGREES": math.degrees, "RADIANS": math.radians,
 }.items():
-    fn(_name)(lambda x, _f=_f: _f(to_number(x)))
+    fn(_name, max_args=1)(lambda x, _f=_f: _f(to_number(x)))
 
 
 @fn("ASIN")

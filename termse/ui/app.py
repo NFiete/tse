@@ -16,6 +16,7 @@ from textual.command import CommandPalette
 from textual.widgets import DataTable, Footer, Input, ListView, OptionList, Static
 
 from ..format.numfmt import format_value
+from ..formula import complete
 from ..formula.errors import ExcelError
 from ..formula.parser import REFT, SREFT, FormulaSyntaxError, Unsupported, tokenize
 from ..formula.registry import wildcard_regex
@@ -28,6 +29,7 @@ from .dialogs import (
     TextBoxesDialog,
 )
 from . import keymap, pipe
+from .completion import CompletionPopup
 from .filterdialog import FilterDialog
 from .quickfix import QuickfixPane
 from .grid import Grid
@@ -169,6 +171,7 @@ class TermSEApp(App):
         self._find_state = None
         self.tracing: audit.Trace | None = None  # traced precedents/dependents (the trace list)
         self.qf_index = -1  # trace entry last jumped to
+        self._completion_dismissed = -1  # start of the word whose completion list Esc closed
 
     # ------------------------------------------------------------------ layout
 
@@ -182,6 +185,7 @@ class TermSEApp(App):
         yield SheetTabs(id="tabs")
         yield StatusBar(id="status")
         yield Footer(compact=True, show_command_palette=True)
+        yield CompletionPopup(id="completion")
 
     @property
     def grid(self) -> Grid:
@@ -191,8 +195,13 @@ class TermSEApp(App):
     def formula(self) -> FormulaInput:
         return self.query_one("#formula", FormulaInput)
 
+    @property
+    def popup(self) -> CompletionPopup:
+        return self.query_one("#completion", CompletionPopup)
+
     def on_mount(self):
         self.theme = "textual-dark"
+        self.watch(self.formula, "cursor_position", lambda _: self._update_completion(), init=False)
         self._keymap_errors()
         path = self.path_arg
         if path and os.path.exists(path):
@@ -426,7 +435,84 @@ class TermSEApp(App):
         g = self.grid
         g.edit_text = event.value
         self._update_ref_highlights(event.value)
+        self._update_completion()
         g.refresh()
+
+    # ------------------------------------------------------------------ autocomplete
+
+    def _formula_x(self, index: int) -> int:
+        """Screen x of character `index` of the formula bar text."""
+        inp = self.formula
+        x = inp.region.x + inp.styles.padding.left + inp._position_to_cell(index) - int(inp.scroll_offset.x)
+        return max(inp.region.x, x)
+
+    def _update_completion(self):
+        """Show completions for the name at the cursor, else the hint for the function the cursor
+        is in, else nothing."""
+        pop = self.popup
+        e = self.editing
+        inp = self.formula
+        text = inp.value
+        if e is None or not text.startswith("=") or self.book is None:
+            self._completion_dismissed = -1
+            pop.hide()
+            return
+        ctx = complete.context(text, inp.cursor_position)
+        y = inp.region.y + inp.region.height
+        if not ctx.prefix or ctx.prefix_start != self._completion_dismissed:
+            self._completion_dismissed = -1
+        if ctx.prefix and self.point is None and self._completion_dismissed < 0:
+            items = complete.candidates(self.book, e.sheet, ctx.prefix)
+            if items:
+                pop.show_list(items, self._formula_x(ctx.prefix_start), y)
+                return
+        if ctx.call is not None:
+            sig = complete.signature(ctx.call.name)
+            if sig is not None:
+                pop.show_hint(sig, ctx.call.arg, self._formula_x(ctx.call.start), y)
+                return
+        pop.hide()
+
+    def accept_completion(self) -> bool:
+        """Replace the name at the cursor with the highlighted completion."""
+        c = self.popup.selected
+        if c is None or self.editing is None:
+            return False
+        inp = self.formula
+        text, pos = inp.value, inp.cursor_position
+        ctx = complete.context(text, pos)
+        start = ctx.prefix_start if ctx.prefix else pos
+        ins = c.insert
+        if ins.endswith("(") and text.startswith("(", pos):
+            ins = ins[:-1]
+            new_pos = start + len(ins) + 1
+        else:
+            new_pos = start + len(ins)
+        self.end_point()
+        if not ins.endswith("("):
+            self._completion_dismissed = start  # the name is complete: don't offer it again
+        inp.value = text[:start] + ins + text[pos:]
+        inp.cursor_position = new_pos
+        inp.focus()
+        self._update_completion()
+        return True
+
+    def _completion_key(self, key: str) -> bool:
+        """Keys for the open completion list."""
+        pop = self.popup
+        if not pop.listing:
+            return False
+        if key in ("down", "up"):
+            pop.move(1 if key == "down" else -1)
+            return True
+        if key == "tab":
+            return self.accept_completion()
+        if key == "escape" and self.vi is None:
+            ctx = complete.context(self.formula.value, self.formula.cursor_position)
+            self._completion_dismissed = ctx.prefix_start
+            self._update_completion()
+            return True
+        return False
 
     def _update_ref_highlights(self, text: str):
         g = self.grid
@@ -534,6 +620,8 @@ class TermSEApp(App):
         if e is None:
             return False
         key = event.key
+        if self._completion_key(key):
+            return True
         if key in ("enter", "ctrl+j", "ctrl+m"):
             self.commit_edit((1, 0))
             return True
@@ -599,6 +687,7 @@ class TermSEApp(App):
             return
         inp = self.formula
         self.end_point()
+        self.popup.hide()
 
         def put(text: str):
             if self.editing is not e:
@@ -679,6 +768,7 @@ class TermSEApp(App):
         g = self.grid
         self.editing = None
         self.point = None
+        self.popup.hide()
         g.edit_cell = None
         g.ref_highlights = []
         g.focus()
@@ -2649,6 +2739,8 @@ class TermSEApp(App):
         """The open command palette, or the focused list widget, that ctrl+j/k/n/p should move in."""
         if CommandPalette.is_open(self):
             return self.screen
+        if self.editing is not None and self.popup.listing:
+            return self.popup
         w = self.focused
         return w if isinstance(w, (OptionList, DataTable, ListView)) else None
 
@@ -2656,6 +2748,8 @@ class TermSEApp(App):
         m = self._menu()
         if isinstance(m, CommandPalette):  # what its own down/up bindings run
             await self.run_action("cursor_down" if d > 0 else "command_list('cursor_up')", m)
+        elif isinstance(m, CompletionPopup):
+            m.move(d)
         elif m is not None:
             m.action_cursor_down() if d > 0 else m.action_cursor_up()
 
