@@ -14,7 +14,7 @@ from textual.widget import Widget
 from ..format.numfmt import fit_general, format_value
 from ..format.style import CellLook, StyleResolver, contrast
 from ..formula.errors import ExcelError
-from ..model import outline
+from ..model import autofilter, outline
 from ..model.refs import MAX_COL, MAX_ROW, Rect, col_letter, parse_addr
 from . import keymap
 from .theme import DARK, Palette
@@ -343,8 +343,8 @@ class Grid(Widget, can_focus=True):
             self._layout_key = None
 
     def hit(self, x: int, y: int):
-        """-> ("cell", r, c) | ("row", r) | ("col", c) | ("corner",) | ("outline", Group) |
-        ("level", axis, n) | None"""
+        """-> ("cell", r, c) | ("filter", r, c) | ("row", r) | ("col", c) | ("corner",) |
+        ("outline", Group) | ("level", axis, n) | None"""
         L = self.layout()
 
         def col_at():
@@ -383,6 +383,8 @@ class Grid(Widget, can_focus=True):
         if x < L.cells_x:
             return ("row", r)
         c = col_at()
+        if c is not None and self.filter_button_at(x, r, c):
+            return ("filter", r, c)
         return ("cell", r, c) if c is not None else None
 
     # ------------------------------------------------------------------ outline symbols
@@ -666,6 +668,10 @@ class Grid(Widget, can_focus=True):
         if h[0] == "level":
             app.show_outline_level(h[1], h[2])
             return
+        if h[0] == "filter":
+            self.set_cursor(h[1], h[2])
+            app.filter_menu(h[1], h[2])
+            return
         if h[0] == "cell":
             self.set_cursor(h[1], h[2], extend=event.shift)
             self._dragging, self._drag_mode = True, "cell"
@@ -905,6 +911,9 @@ class Grid(Widget, can_focus=True):
         hstyle = self._style(p.header_sel_fg if row_sel else p.header_fg, p.header_sel_bg if row_sel else p.header_bg,
                              bold=row_sel)
         frozen_last = idx == L.n_frozen_rows_visible - 1 and L.frozen_rows
+        fmarks = autofilter.marks(self.book, self.sheet)
+        if not row_sel and any(a <= r <= b for a, b in fmarks.spans):
+            hstyle = self._style(p.filter_fg, p.header_bg)  # a filtered list, as Excel's blue row numbers
         segs.append(Segment(str(r).rjust(L.header_w - 1) + " ", hstyle))
         merges = [mr for mr in self.sheet.ws.merged_cells.ranges if mr.min_row <= r <= mr.max_row] \
             if self.sheet.ws.merged_cells.ranges else []
@@ -995,6 +1004,8 @@ class Grid(Widget, can_focus=True):
         strip = strip.crop(0, width)
         if self.sheet.shape_anchors:
             strip = self._shape_marks(strip, L, r)
+        if fmarks.buttons:
+            strip = self._filter_marks(strip, L, r, fmarks.buttons)
         if frozen_last:
             strip = Strip([Segment(s.text, s.style + Style(underline=True)) if s.style else s for s in strip])
         return strip
@@ -1016,6 +1027,41 @@ class Grid(Widget, can_focus=True):
             mark = Segment("◥", (segs[0].style or Style()) + color)
             strip = Strip([*before, mark, *after], strip.cell_length)
         return strip
+
+    def _filter_marks(self, strip: Strip, L: Layout, r: int, buttons: dict) -> Strip:
+        """Draw AutoFilter buttons in the last text column of header cells in row r: ▾, or a bold ▼
+        when the column has criteria."""
+        for c, x, w in L.cols:
+            active = buttons.get((r, c))
+            if active is None or w < 3:
+                continue
+            gx = x + w - 2
+            if gx >= strip.cell_length:
+                continue
+            before, mid, after = strip.divide([gx, gx + 1, strip.cell_length])
+            segs = list(mid)
+            base = (segs[0].style if segs else None) or Style()
+            style = base + Style(color="#" + self.palette.filter_fg, bold=active)
+            strip = Strip([*before, Segment("▼" if active else "▾", style), *after], strip.cell_length)
+        return strip
+
+    def cell_screen_pos(self, r: int, c: int) -> tuple[int, int] | None:
+        """Screen (x, y) just below cell (r, c), if it's showing."""
+        L = self.layout()
+        x = next((cx for cc, cx, w in L.cols if cc == c), None)
+        if x is None or r not in L.rows:
+            return None
+        y = L.co_h + 1 + L.rows.index(r)
+        return self.region.x + x, self.region.y + y + 1
+
+    def filter_button_at(self, x: int, r: int, c: int) -> bool:
+        """Is screen column x on the filter button of cell (r, c)?"""
+        if self.sheet is None or (r, c) not in autofilter.marks(self.book, self.sheet).buttons:
+            return False
+        for cc, cx, w in self.layout().cols:
+            if cc == c:
+                return w >= 3 and x == cx + w - 2
+        return False
 
     def _outline_styles(self) -> tuple[Style, Style, Style]:
         """-> (background, bar, button)"""

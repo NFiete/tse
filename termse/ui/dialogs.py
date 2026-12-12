@@ -312,6 +312,13 @@ HELP_TEXT = """\
   Alt+F10                       text boxes in the file (read only): list, full text, go to;
                                 cells with one have ◥ on their border and show it in the status bar
 
+[b]Filtering[/b]
+  Alt+L  or Ctrl+Shift+L        add filter buttons (▾) to the current region or table, or remove them
+  Alt+Down  or click ▾          the column's filter: tick values (Space; typing searches), or
+                                Text / Number / Date Filters, Top 10, average, colour; ▼ = filtered
+  Ctrl+Alt+L                    reapply the filters after editing the data
+  Ctrl+P "Filter: …"            clear one column or all, filter by the selected cell's value
+
 [b]Tracing formulas[/b]
   Alt+P / Alt+D                 trace precedents (cells the selection's formulas use) /
                                 dependents (formulas that use the selection); press again for
@@ -368,6 +375,8 @@ VI_HELP_TEXT = """\
   :cn :cp :cfirst :clast :cc N  the same as commands;  :copen :cclose :cwindow the list
   :w \\[file]  :q  :wq  :x  :q!   save, quit (ZZ = :x, ZQ = :q!);  :e file, :sav file
   :B12  :Sheet2!A1  :Rate       go to a cell, range or name;  :sort  :sort! sort the selection
+  :filter  :filter!             add / remove filter buttons;  clear every filter
+  :filter reapply|value|open    reapply, filter by the cell's value, open the column's filter
   :pipe cmd  (or !)             pipe the selection, or the file path, to a shell command;
                                 -x the workbook, -c CSV, -r put the output back, -b background
   :!cmd  :r! cmd               run a shell command / write its output at the cursor

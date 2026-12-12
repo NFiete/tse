@@ -48,7 +48,7 @@ _KEEP = object()
 
 class Formula:
     __slots__ = ("text", "ast", "volatile", "unsupported", "error", "array", "positional", "structured",
-                 "uses_names", "legacy", "arrayish")
+                 "uses_names", "legacy", "arrayish", "hidden_aware")
 
     def __init__(self, text: str):
         self.text = text  # display form, with leading '='
@@ -64,6 +64,8 @@ class Formula:
         self.legacy = False
         # The last result was an array or range (saved as a dynamic-array formula).
         self.arrayish = False
+        # Uses SUBTOTAL/AGGREGATE, whose result depends on which rows are hidden.
+        self.hidden_aware = False
 
 
 class Sheet:
@@ -154,6 +156,12 @@ class Sheet:
     def row_hidden(self, r: int) -> bool:
         d = self.ws.row_dimensions.get(r)
         return bool(d is not None and d.hidden)
+
+    def row_filtered(self, r: int) -> bool:
+        """Is row r hidden by an AutoFilter (rather than hidden by hand)?"""
+        from .autofilter import row_filtered
+
+        return row_filtered(self.book, self, r)
 
     def invalidate_layout(self):
         self._colw = None
@@ -258,6 +266,9 @@ class Workbook:
         self._tx_expand = False
         self.legacy: set[int] = set()  # id()s of cells holding formulas loaded without dynamic-array support
         self._spill_changed: list = []  # (sheet, r1, c1, r2, c2, anchor) whose spilled values changed
+        self.filter_gen = 0  # bumped by AutoFilter changes (model/autofilter.py caches per sheet)
+        self._af_cache: dict = {}
+        self._af_styles = None
         self._load_names()
 
     # ------------------------------------------------------------------ setup
@@ -723,6 +734,7 @@ class Workbook:
             f.unsupported = sorted(unsupported) if unsupported else []
             f.volatile = dyn or any(functions[n].volatile for n in funcs if n in functions)
             f.positional = "ROW" in funcs or "COLUMN" in funcs or "CELL" in funcs
+            f.hidden_aware = "SUBTOTAL" in funcs or "AGGREGATE" in funcs
             by_name = self.sheet_by_name
             for n in ref_nodes:
                 s = sheet if n.sheet is None else by_name(n.sheet)
@@ -901,6 +913,11 @@ class Workbook:
         elif self._spill_changed:
             dirty = self._settle_spills()
         return dirty
+
+    def visibility_changed(self) -> set:
+        """Rows were hidden or shown: recalculate SUBTOTAL/AGGREGATE formulas and what uses them."""
+        keys = {(s, r, c) for s in self.sheets for (r, c), f in s.formulas.items() if f.hidden_aware}
+        return self.recalc(keys) if keys else set()
 
     def recalc_all(self):
         dirty = {(s, r, c) for s in self.sheets for (r, c) in s.formulas}

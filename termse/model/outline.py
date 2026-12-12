@@ -155,6 +155,8 @@ def _apply(book, sheet, axis: str, state: dict):
             d.outlineLevel, d.hidden, d.collapsed = lv, hidden, flag
     sheet.invalidate_layout()
     book.modified = True
+    if axis == "row":
+        book.visibility_changed()  # SUBTOTAL(10x, ...) skips hidden rows
 
 
 def _change(book, sheet, axis: str, new: dict, label: str, where: Rect | None) -> bool:

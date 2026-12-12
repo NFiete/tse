@@ -451,22 +451,85 @@ def SUMIFS(ctx, sum_range, *args):
     return _sum([v for v in vals if is_number(v)])
 
 
+def _visible_parts(ctx, ref, skip_hidden: bool, skip_filtered: bool, skip_nested: bool) -> list:
+    """The parts of a reference SUBTOTAL/AGGREGATE look at: without hidden rows (all of them, or only
+    rows hidden by a filter) and without cells that are themselves SUBTOTAL/AGGREGATE formulas."""
+    if not isinstance(ref, RefValue) or not hasattr(ref.sheet, "ws"):
+        return [ref]
+    sheet = ref.sheet
+    mr, mc = ctx.engine.bounds(sheet)
+    r1, c1 = ref.r1, ref.c1
+    r2, c2 = min(ref.r2, mr), min(ref.c2, mc)
+    if r2 < r1 or c2 < c1:
+        return [ref]
+    drop = set()
+    if skip_hidden or skip_filtered:
+        for r, d in sheet.ws.row_dimensions.items():
+            if d.hidden and r1 <= r <= r2 and (skip_hidden or sheet.row_filtered(r)):
+                drop.add(r)
+    holes: dict = {}
+    if skip_nested:
+        fs = sheet.formulas
+        if (r2 - r1 + 1) * (c2 - c1 + 1) <= len(fs):
+            cells = ((r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1) if (r, c) in fs)
+        else:
+            cells = (rc for rc in fs if r1 <= rc[0] <= r2 and c1 <= rc[1] <= c2)
+        for r, c in cells:
+            if fs[(r, c)].hidden_aware:
+                holes.setdefault(r, set()).add(c)
+    if not drop and not holes:
+        return [ref]
+    parts, start = [], None
+    for r in range(r1, r2 + 1):
+        if r not in drop and r not in holes:
+            if start is None:
+                start = r
+            continue
+        if start is not None:
+            parts.append(RefValue(sheet, start, c1, r - 1, c2))
+            start = None
+        if r in holes and r not in drop:
+            run = None
+            for c in range(c1, c2 + 1):
+                if c in holes[r]:
+                    if run is not None:
+                        parts.append(RefValue(sheet, r, run, r, c - 1))
+                    run = None
+                elif run is None:
+                    run = c
+            if run is not None:
+                parts.append(RefValue(sheet, r, run, r, c2))
+    if start is not None:
+        parts.append(RefValue(sheet, start, c1, r2, c2))
+    # nothing left: a reference past the used area, which reads as empty
+    return parts or [RefValue(sheet, MAX_ROW + 1, 1, MAX_ROW + 1, 1)]
+
+
+def _visible(ctx, refs, skip_hidden: bool, skip_filtered: bool, skip_nested: bool) -> list:
+    return [p for ref in refs for p in _visible_parts(ctx, ref, skip_hidden, skip_filtered, skip_nested)]
+
+
 @fn("SUBTOTAL", kind="raw", min_args=2)
 def SUBTOTAL(ctx, code, *refs):
+    """Rows hidden by a filter are always skipped; 101-111 also skip rows hidden by hand. Other
+    SUBTOTAL/AGGREGATE results in the range are skipped so totals aren't counted twice."""
     from . import stats_fns as st
     from ..registry import scalar_arg
 
-    n = to_int(scalar_arg(ctx, code)) % 100
+    raw = to_int(scalar_arg(ctx, code))
+    n = raw % 100
     table = {1: st.AVERAGE, 2: st.COUNT, 3: st.COUNTA, 4: st.MAX, 5: st.MIN, 6: PRODUCT,
              7: st.STDEV, 8: st.STDEVP, 9: SUM, 10: st.VAR, 11: st.VARP}
     f = table.get(n)
-    if f is None:
+    if f is None or raw // 100 > 1:
         raise XLError(VALUE)
-    return f(ctx, *refs)
+    return f(ctx, *_visible(ctx, refs, raw >= 100, True, True))
 
 
 @fn("AGGREGATE", kind="raw", min_args=3)
 def AGGREGATE(ctx, code, options, *refs):
+    """options: 0-3 skip nested SUBTOTAL/AGGREGATE results; 1, 3, 5, 7 skip hidden rows;
+    2, 3, 6, 7 skip errors."""
     from . import stats_fns as st
     from ..registry import scalar_arg
 
@@ -474,14 +537,19 @@ def AGGREGATE(ctx, code, options, *refs):
     simple = {1: st.AVERAGE, 2: st.COUNT, 3: st.COUNTA, 4: st.MAX, 5: st.MIN, 6: PRODUCT,
               7: st.STDEV, 8: st.STDEVP, 9: SUM, 10: st.VAR, 11: st.VARP, 12: st.MEDIAN}
     opt = to_int(scalar_arg(ctx, options))
+    if not 0 <= opt <= 7:
+        raise XLError(VALUE)
     ignore_errors = opt in (2, 3, 6, 7)
+    hidden, nested = opt in (1, 3, 5, 7), opt <= 3
     if n in simple:
+        refs = _visible(ctx, refs, hidden, False, nested)
         if ignore_errors:
             vals = [v for v, _ in flatten(ctx, refs) if is_number(v)]
             return simple[n](ctx, Array([vals or [None]]))
         return simple[n](ctx, *refs)
     if n in (14, 15, 16, 17, 18, 19):
-        data = [v for v, _ in flatten(ctx, refs[:1]) if is_number(v) or not ignore_errors]
+        data_refs = _visible(ctx, refs[:1], hidden, False, nested)
+        data = [v for v, _ in flatten(ctx, data_refs) if is_number(v) or not ignore_errors]
         k = refs[1] if len(refs) > 1 else MISSING
         arr = Array([data or [None]])
         f = {14: st.LARGE, 15: st.SMALL, 16: st.PERCENTILE, 17: st.QUARTILE,

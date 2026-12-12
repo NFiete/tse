@@ -722,6 +722,23 @@ class ViKeys:
             app.action_undo_tree()
         elif cmd == "sort":
             app.sort_selection(descending=bang)
+        elif cmd in ("fi", "filt", "filter"):
+            # :filter adds/removes filter buttons; :filter! clears every criterion;
+            # :filter reapply | value | open
+            self.exit_visual(collapse=False)
+            if bang:
+                app.clear_filters()
+            elif not arg:
+                app.action_toggle_filter()
+            elif "reapply".startswith(arg):
+                app.action_reapply_filter()
+            elif "value".startswith(arg):
+                app.filter_by_value()
+            elif "open".startswith(arg):
+                app.action_filter_menu()
+            else:
+                app.notify(f"Unknown :filter argument: {arg} (reapply, value, open)", severity="error",
+                           markup=False)
         elif cmd in ("pi", "pipe"):
             if arg:
                 self.exit_visual(collapse=False)

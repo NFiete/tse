@@ -21,13 +21,14 @@ from ..formula.parser import REFT, SREFT, FormulaSyntaxError, Unsupported, token
 from ..formula.registry import wildcard_regex
 from .. import settings
 from ..io import xlsx
-from ..model import audit, names, outline, shapes, structure, tables
+from ..model import audit, autofilter, names, outline, shapes, structure, tables
 from ..model.refs import MAX_COL, MAX_ROW, Rect, addr, col_letter, quote_sheet
 from .dialogs import (
     ChoiceDialog, FindDialog, HelpScreen, InputDialog, NameEditDialog, NameManagerDialog, TableDialog,
     TextBoxesDialog,
 )
 from . import keymap, pipe
+from .filterdialog import FilterDialog
 from .quickfix import QuickfixPane
 from .grid import Grid
 from .theme import DARK, LIGHT
@@ -135,6 +136,9 @@ class TermSEApp(App):
         Binding("alt+shift+up", "outline(True)", show=False),
         Binding("alt+shift+down", "outline(False)", show=False),
         Binding("alt+f", "cycle_format(1)", show=False),
+        Binding("alt+down", "filter_menu", show=False),
+        Binding("ctrl+shift+l,alt+l", "toggle_filter", show=False),
+        Binding("ctrl+alt+l", "reapply_filter", show=False),
         Binding("alt+shift+f", "cycle_format(-1)", show=False),
         Binding("escape", "escape", show=False),
         Binding("ctrl+q", "quit_app", "Quit", priority=True),
@@ -359,6 +363,10 @@ class TermSEApp(App):
                 text = " | ".join(b.text.replace("\n", " / ") for b in boxes)
                 msg = ("Text box: " if len(boxes) == 1 else f"{len(boxes)} text boxes: ") + text[:200] + \
                       "  (Alt+F10: all text boxes)"
+            elif (r, c) in autofilter.marks(self.book, sheet).buttons:
+                f = autofilter.filter_at(self.book, sheet, r, c)
+                desc = autofilter.describe(f.column(c - f.c1)) if f is not None else ""
+                msg = (f"Filter: {desc}" if desc else "Filter button") + "  (Alt+Down: open filter)"
             else:
                 hit = tables.table_at(self.book, sheet, r, c)
                 if hit is not None:
@@ -984,6 +992,7 @@ class TermSEApp(App):
                 for r, h in state.items():
                     sheet.ws.row_dimensions[r].hidden = h
                 self.book.modified = True
+                self.book.visibility_changed()
 
             new = {r: hidden for r in rows}
             apply(new)
@@ -1848,6 +1857,163 @@ class TermSEApp(App):
         self.after_change(layout=True)
         return True
 
+    # ------------------------------------------------------------------ AutoFilter
+
+    def _filter_here(self):
+        g = self.grid
+        return autofilter.filter_at(self.book, g.sheet, *g.active)
+
+    def _need_filter(self):
+        if not self._need_grid():
+            return None
+        f = self._filter_here() or autofilter.sheet_filter(self.book, self.grid.sheet)
+        if f is None:
+            self.set_message("No filter here (Alt+L or Ctrl+Shift+L adds filter buttons)")
+        return f
+
+    def action_filter_menu(self):
+        """Alt+Down: open the filter dropdown of the column at the cursor."""
+        if not self._need_grid():
+            return
+        f = self._filter_here()
+        if f is None:
+            self.set_message("No filter here (Alt+L or Ctrl+Shift+L adds filter buttons)")
+            return
+        self.filter_menu(f.r1, self.grid.active[1])
+
+    def filter_menu(self, r: int, c: int):
+        book, sheet = self.book, self.grid.sheet
+        f = autofilter.filter_at(book, sheet, r, c)
+        if f is None:
+            return
+        idx = c - f.c1
+        fc = f.column(idx)
+        info = autofilter.column_info(book, f, idx)
+        header = tables._header_text(book, sheet, f.r1, c) or f"Column {col_letter(c)}"
+        editable = fc is None or fc.iconFilter is None
+        anchor = self.grid.cell_screen_pos(f.r1, c)
+        self.push_screen(FilterDialog(header, info, autofilter.describe(fc), editable, anchor),
+                         lambda spec: self._apply_filter_spec(f, idx, info, spec))
+
+    def _filter_value(self, name: str, text: str):
+        """A condition's value: a number (dates as serials) unless it's a text pattern."""
+        from ..model.inputparse import parse_input
+
+        if autofilter.CONDITIONS[name][1] != "{}":
+            return text
+        p = parse_input(text.strip(), self.book.epoch1904)
+        return p.value if p.kind == "number" else text.strip()
+
+    def _apply_filter_spec(self, f, idx: int, info, spec):
+        if spec is None or self.book is None:
+            return
+        book = self.book
+        kind = spec[0]
+        if kind == "clear":
+            fc = None
+        elif kind == "checklist":
+            fc = autofilter.checklist_filter(info, spec[1], spec[2], spec[3])
+        elif kind == "custom":
+            conds = [autofilter.condition(name, self._filter_value(name, text)) for name, text in spec[1]]
+            fc = autofilter.custom_filter(conds, spec[2])
+        elif kind == "top10":
+            fc = autofilter.top10_filter(spec[1], spec[2], spec[3])
+        elif kind == "dynamic":
+            fc = autofilter.dynamic_filter(spec[1])
+        elif kind == "colour":
+            fc = autofilter.color_filter(book, spec[1], spec[2])
+        else:
+            return
+        self._after_filter(autofilter.set_column(book, f, idx, fc, "Clear filter" if fc is None else "Filter"))
+
+    def _after_filter(self, counts):
+        self.grid.invalidate()
+        self._cursor_to_visible()
+        self.after_change(layout=True)
+        if counts is not None:
+            shown, total = counts
+            self.set_message(f"{shown} of {total} records found")
+
+    def action_toggle_filter(self):
+        """Alt+L / Ctrl+Shift+L: add filter buttons to the current region (or table), or remove them."""
+        if not self._need_grid():
+            return
+        g = self.grid
+        book, sheet = self.book, g.sheet
+        r, c = g.active
+        hit = tables.table_at(book, sheet, r, c)
+        if hit is not None:
+            if not hit.g.hdr:
+                self.set_message("Filter buttons need a header row: turn on the table's header row first")
+                return
+            if hit.table.autoFilter is not None:
+                f = next(x for x in autofilter.filters_of(book, sheet) if x.table == hit.table.name)
+                autofilter.remove(book, f)
+                msg = f"Removed the filter buttons from table {hit.name}"
+            else:
+                autofilter.create(book, sheet, hit.g.rect, table=hit.table.name)
+                msg = f"Added filter buttons to table {hit.name}"
+        else:
+            f = autofilter.sheet_filter(book, sheet)
+            if f is not None:
+                autofilter.remove(book, f)
+                msg = "Removed the filter"
+            else:
+                sel = book.clip(sheet, g.selection)
+                rect = sel if sel.rows * sel.cols > 1 else self._current_region(r, c)
+                if rect.rows * rect.cols == 1 and book.get_value(sheet, r, c) in (None, ""):
+                    self.set_message("Select a range with a header row, or a cell in one, to filter it")
+                    return
+                for t in tables.tables_of(book):
+                    if t.sheet is sheet and not (t.g.r2 < rect.r1 or t.g.r1 > rect.r2 or t.g.c2 < rect.c1
+                                                 or t.g.c1 > rect.c2):
+                        self.set_message(f"That range overlaps table {t.name}, which has its own filter")
+                        return
+                autofilter.create(book, sheet, rect)
+                msg = f"Added filter buttons to {rect.a1()} (Alt+Down on a header opens its filter)"
+        self._after_filter(None)
+        self.set_message(msg)
+
+    def action_reapply_filter(self):
+        f = self._need_filter()
+        if f is not None:
+            self._after_filter(autofilter.reapply(self.book, f))
+
+    def clear_filters(self):
+        f = self._need_filter()
+        if f is not None:
+            self._after_filter(autofilter.clear_all(self.book, f))
+
+    def clear_column_filter(self):
+        f = self._need_filter()
+        if f is None:
+            return
+        c = self.grid.active[1]
+        if not f.c1 <= c <= f.c2:
+            self.set_message("The cursor isn't in a filtered column")
+            return
+        self._after_filter(autofilter.set_column(self.book, f, c - f.c1, None, "Clear filter"))
+
+    def filter_by_value(self):
+        """Keep only the rows whose value in this column matches the cell at the cursor."""
+        if not self._need_grid():
+            return
+        g = self.grid
+        book, sheet = self.book, g.sheet
+        r, c = g.active
+        f = self._filter_here()
+        if f is None and autofilter.sheet_filter(book, sheet) is None and tables.table_at(book, sheet, r, c) is None:
+            region = self._current_region(r, c)
+            if region.rows < 2:
+                self.set_message("No data to filter here")
+                return
+            f = autofilter.create(book, sheet, region)
+        if f is None or not f.contains(r, c) or r == f.r1:
+            self.set_message("Put the cursor on a value in a filtered list")
+            return
+        fc = autofilter.value_filter(book, sheet, r, c)
+        self._after_filter(autofilter.set_column(book, f, c - f.c1, fc, "Filter by value"))
+
     # ------------------------------------------------------------------ tables
 
     def _table_here(self):
@@ -2574,6 +2740,17 @@ class TermSEApp(App):
                 lambda: self.sort_selection(False))
         yield C("Sort descending", "Sort the selection (or current region) by the active column, Z→A",
                 lambda: self.sort_selection(True))
+        yield C("Filter: toggle filter buttons", "Add filter buttons to the current region or table, or remove "
+                "them (Alt+L / Ctrl+Shift+L)", self.action_toggle_filter)
+        yield C("Filter: filter by selected cell's value", "Show only rows with the same value in this column",
+                self.filter_by_value)
+        if self._filter_here() is not None or autofilter.sheet_filter(self.book, self.grid.sheet) is not None:
+            yield C("Filter: open column filter", "The filter dropdown of the column at the cursor (Alt+Down)",
+                    self.action_filter_menu)
+            yield C("Filter: clear filter from column", "Remove this column's criteria", self.clear_column_filter)
+            yield C("Filter: clear all filters", "Show every row of the filtered list", self.clear_filters)
+            yield C("Filter: reapply", "Filter again after editing the data (Ctrl+Alt+L)",
+                    self.action_reapply_filter)
         yield C("Freeze panes at cursor", "Keep rows above and columns left of the cursor visible",
                 lambda: self.freeze("cursor"))
         yield C("Freeze top row", "Keep row 1 visible", lambda: self.freeze("row"))

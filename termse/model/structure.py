@@ -1,7 +1,7 @@
 """Structural edits: insert/delete rows and columns, add/rename/delete sheets."""
 from __future__ import annotations
 
-from copy import copy
+from copy import copy, deepcopy
 
 from openpyxl.cell.cell import MergedCell
 from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
@@ -376,8 +376,8 @@ def _shift_sheet_settings(book, target_sheet, axis: str, f):
     ws = target_sheet.ws
     af = ws.auto_filter
     if af.ref:
-        new = _shift_multicell(MultiCellRange(af.ref), axis, f)
-        af.ref = next(iter(new.ranges)).coord if new.ranges else None
+        _shift_auto_filter(af, axis, f)
+        book.filter_gen += 1
     if ws._print_area:
         new = _shift_multicell(ws._print_area, axis, f)
         ws.print_area = [r.coord for r in new.ranges] or None
@@ -388,6 +388,35 @@ def _shift_sheet_settings(book, target_sheet, axis: str, f):
         res = f(col_index(ws._print_cols.min_col), col_index(ws._print_cols.max_col))
         _set_print_titles(ws, ws.print_title_rows,
                           None if res is None else f"{col_letter(res[0])}:{col_letter(res[1])}")
+
+
+def _shift_auto_filter(af, axis: str, f):
+    """Move a sheet AutoFilter's range; for columns, keep each criterion on its own column."""
+    from openpyxl.utils.cell import range_boundaries
+
+    try:
+        old_c1 = range_boundaries(af.ref)[0]
+    except (TypeError, ValueError):
+        old_c1 = None
+    new = _shift_multicell(MultiCellRange(af.ref), axis, f)
+    af.ref = next(iter(new.ranges)).coord if new.ranges else None
+    if af.ref is None:
+        af.filterColumn = []
+        af.sortState = None
+        return
+    if axis != "col" or old_c1 is None:
+        return
+    new_c1 = range_boundaries(af.ref)[0]
+    keep = []
+    for fc in af.filterColumn:
+        if fc.colId is None:
+            continue
+        res = f(old_c1 + fc.colId, old_c1 + fc.colId)
+        if res is None:
+            continue  # its column was deleted
+        fc.colId = res[0] - new_c1
+        keep.append(fc)
+    af.filterColumn = keep
 
 
 def _set_print_titles(ws, rows: str | None, cols: str | None):
@@ -406,7 +435,7 @@ def _settings_state(book) -> dict:
     for s in book.sheets:
         ws = s.ws
         out[s] = (deepcopy(ws.data_validations.dataValidation), deepcopy(ws.conditional_formatting._cf_rules),
-                  ws.auto_filter.ref, [r.coord for r in ws._print_area.ranges] if ws._print_area else None,
+                  deepcopy(ws.auto_filter), [r.coord for r in ws._print_area.ranges] if ws._print_area else None,
                   ws.print_title_rows, ws.print_title_cols)
     return out
 
@@ -416,7 +445,8 @@ def _restore_settings(book, state: dict):
         ws = s.ws
         ws.data_validations.dataValidation = dvs
         ws.conditional_formatting._cf_rules = cfs
-        ws.auto_filter.ref = af
+        ws.auto_filter = deepcopy(af)
+        book.filter_gen += 1
         ws.print_area = area
         _set_print_titles(ws, rows, cols)
 
